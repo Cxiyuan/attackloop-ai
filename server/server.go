@@ -4882,6 +4882,7 @@ func (s *Server) settingsPayload() map[string]any {
 	limits := notifyLimits(s.m.pg)
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
+		"redteam_exploitation_enabled": s.m.RedteamExploitationEnabled(),
 		"traffic_retention_days":   trafficRetentionDays(s.m.pg),
 		"agent_traffic_binding":    boolSettingOrFailClosed(s.m.pg, settingAgentTrafficBinding, defaultAgentTrafficBinding),
 		"triage_profile_id":        s.triageProfileID(),
@@ -4966,6 +4967,10 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TrafficCapture      *bool `json:"traffic_capture"`
+		// Red-team exploitation (WAF bypass + GetShell). Off by default; the
+		// evidence a run produces is recorded per task, independent of
+		// traffic_capture, and the tools are revoked as soon as this is false.
+		RedteamExploitation *bool `json:"redteam_exploitation_enabled"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
 		// Traffic retention window in days; 0 keeps recorded traffic forever.
 		TrafficRetentionDays *int  `json:"traffic_retention_days"`
@@ -5151,6 +5156,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	update := settingsUpdate{
 		values: values, concurrencyOn: req.ConcurrencyEnabled, concurrencyLimit: req.ConcurrencyLimit,
 		llmRecord: req.LLMRecord, trafficCapture: req.TrafficCapture, globalProxy: req.GlobalProxy,
+		redteamExploitation: req.RedteamExploitation,
 		webSearchOn: req.WebSearchEnabled, webSearchBackend: req.WebSearchBackend, webSearchProxy: req.WebSearchProxy,
 		braveKey: req.BraveKey, tavilyKey: req.TavilyKey, keenableKey: req.KeenableKey,
 	}
@@ -5182,7 +5188,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.invalidateProfileAgents()
 	}
 	// The provider chain, capture-off egress and web search are baked into agents at build time.
-	changed := poolChanged || req.TrafficCapture != nil || req.GlobalProxy != nil ||
+	changed := poolChanged || req.TrafficCapture != nil || req.RedteamExploitation != nil || req.GlobalProxy != nil ||
 		req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.WebSearchProxy != nil ||
 		req.BraveKey != nil || req.TavilyKey != nil || req.KeenableKey != nil
 	if changed {

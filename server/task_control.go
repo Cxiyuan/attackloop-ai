@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -149,6 +150,43 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 // Target-health uses it to revalidate its outage and execution generation at
 // the final control boundary.
 func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
+	out, err := s.applyTaskControlInner(t, action, pauseCause, check)
+	if err == nil && t != nil {
+		switch action {
+		case "pause", "stop", "delete":
+			// A GetShell session is state on the target. Settle it when the task
+			// stops owning it, and never block the control operation on it.
+			s.redteamCleanupTask(t.ID)
+		}
+	}
+	return out, err
+}
+
+// redteamCleanupTask settles the GetShell sessions of a task that is being
+// paused, stopped or deleted. A cmd_http session has no artifact and is closed;
+// a webshell session is recorded as cleanup_failed with an operator-visible
+// residue note, because a teardown request would need the task scope that the
+// control operation no longer has. Nothing is reported as cleaned unless it was.
+func (s *Server) redteamCleanupTask(taskID string) {
+	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	if !s.m.RedteamExploitationEnabled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	closed, failed, note := agent.RedteamTaskCleanup(ctx, s.m.pg, taskID, 10*time.Second)
+	if failed == 0 && note == "" {
+		return
+	}
+	slog.Warn("[redteam] task session cleanup incomplete", "task", taskID, "closed", closed, "failed", failed, "note", note)
+	if _, err := s.m.pg.InsertLogContext(ctx, "warn", "redteam", fmt.Sprintf("task %s: %s", taskID, note)); err != nil {
+		slog.Warn("[redteam] residue note could not be written to the log", "task", taskID, "err", err)
+	}
+}
+
+func (s *Server) applyTaskControlInner(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}

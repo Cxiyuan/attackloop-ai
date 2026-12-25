@@ -89,6 +89,7 @@ type Worker struct {
 	wireRecorder WireRecorder      // raw HTTP exchange recorder (nil = unavailable)
 	wireRuntime  WireRuntime       // live recorder/proxy resolver for wire tools (overrides static)
 	wireProxy    string            // operator global egress proxy for wire tools (empty = direct)
+	redteam      RedteamRuntime    // live red-team switch + task evidence recorder (nil = off)
 	webSearch    WebSearchOpts     // web_search tool backend selection (off by default)
 	tx           *transcript.Store // raw LLM conversation persistence (nil = off)
 	window       int               // context window in tokens (for compaction)
@@ -264,6 +265,16 @@ func (w *Worker) SetWireUpstreamProxy(proxy string) { w.wireProxy = strings.Trim
 // SetWireRuntime installs a live resolver so proxy/recorder changes revoke the
 // authority of a wire-enabled run without rebuilding the Worker instance.
 func (w *Worker) SetWireRuntime(rt WireRuntime) { w.wireRuntime = rt }
+
+// SetRedteamRuntime installs the live red-team switch and task evidence
+// recorder. nil keeps WAF-bypass and GetShell tools out of the tool list and out
+// of the prompt for every run of this worker.
+func (w *Worker) SetRedteamRuntime(rt RedteamRuntime) { w.redteam = rt }
+
+// redteamEnabled reports whether this worker may expose the red-team tools.
+func (w *Worker) redteamEnabled() bool {
+	return w.redteam != nil && w.redteam.Enabled() && w.redteam.Recorder() != nil
+}
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
@@ -762,6 +773,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ctx = WithWireRecorder(ctx, w.wireRecorder)
 		ctx = WithWireUpstreamProxy(ctx, w.wireProxy)
 	}
+	if w.redteam != nil {
+		ctx = WithRedteamRuntime(ctx, w.redteam)
+	}
 	tsx := NewToolSet(ts, name)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)
@@ -795,6 +809,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
 	base = withWireTools(ctx, tsx, base)
+	// Red-team execution tools: only while the operator switch is on and task
+	// evidence storage is available. A disabled switch adds nothing.
+	base = withRedteamTools(ctx, tsx, base, true)
 	// Keep Glob and MultiEdit excluded. Grep uses the same root as Read.
 	base = append(base, workerDefaultTools(w.workDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
@@ -847,6 +864,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	// Red-team prompt text: code-owned, and only present while the switch is on
+	// and the tools above were actually added.
+	staticPart += workerRedteamBlock(w.redteamEnabled())
 	staticPart += workerSearchNotice(staticPart, tools)
 	dynamicTail += toolAvailabilityBlock(ctx)
 	dynamicTail += frameLessonsBlock(w.lessonsBlock)

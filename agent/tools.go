@@ -590,6 +590,13 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 
 func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
 	out := t.overviewTaskFields(ctx)
+	// Red-team perception: only while the operator switch is on, and only for the
+	// planner. It carries no tokens, command text or response bodies.
+	if planning {
+		if rt := redteamOverview(ctx, t); len(rt) > 0 {
+			out["redteam"] = rt
+		}
+	}
 	if ready, err := t.ts.CountReadyIntents(); err == nil {
 		out["frontier_ready"] = ready
 	}
@@ -729,7 +736,7 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 			chainFacts = t.withOlderCapabilities(factNodes)
 		}
 		history := chainHistory{intents: all, yieldsOf: yieldsOf}
-		chains := perceiveUnlockedChains(chainFacts, vulnNodes, activeIntents, credsMeta, history)
+		chains := perceiveUnlockedChains(chainFacts, vulnNodes, activeIntents, credsMeta, history, RedteamEnabledFrom(ctx))
 		chains = append(chains, variantSweeps(chainFacts, vulnNodes, activeIntents, history, maxUnlockedChains-len(chains),
 			func() []sweepRoute { return collectSweepRoutes(t.as, t.taskID) })...)
 		if len(chains) > 0 {

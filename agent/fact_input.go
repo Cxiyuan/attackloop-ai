@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // factASCIISpace lists the horizontal ASCII whitespace the summary pattern
@@ -225,6 +227,9 @@ func exactFactFields(in json.RawMessage, topLevel bool) (map[string]json.RawMess
 			if !topLevel {
 				return nil, fmt.Errorf("unknown field %q", name)
 			}
+		case "subtype":
+			return nil, fmt.Errorf("record_fact cannot set a fact subtype: %q and %q are written only by the red-team tools (waf_profile, getshell_open); record your own observation as an ordinary fact",
+				db.FactSubtypeWAFProfile, db.FactSubtypeFoothold)
 		default:
 			return nil, fmt.Errorf("unknown field %q (field names are case-sensitive)", name)
 		}
