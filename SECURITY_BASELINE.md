@@ -16,6 +16,9 @@
 - `egress-guard` 必须显式设置 `EGRESS_MODE`；未设置即启动失败，空 scope 不再回退 `monitor`。
 - `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
 - runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
+- 红队利用能力（WAF 绕过 / GetShell）由单一设置 `redteam_exploitation_enabled`
+  控制，**默认关闭**，没有环境变量后门；读取失败一律 fail-closed 为 `false`。
+  关闭时相关工具与提示词完全不存在，运行中关闭立即撤销（见第 0.1 节）。
 
 尚未关闭的发布阻断项（截至本提交）：
 
@@ -24,8 +27,32 @@
 - apt 软件包未按版本固定，只依赖发行版仓库的快照。
 - `traffic_capture` 默认仍为 `true`。需要改为显式开启，或在首次运行加入明确的操作员确认；这会改变产品行为和测试预期，需单独变更并跑全量测试。
 - 发布流水线（SBOM、SHA256、provenance/签名、可复现构建、上游差异审查）尚未重建。
-- 本基线尚未接入 CI 自动门禁。
+- CI 自动门禁目前只覆盖 `gofmt` / `go vet` / `go test -p 1` / `tsc --noEmit` /
+  前端 lint 与构建（`.github/workflows/ci.yml`，action 按 commit SHA 固定、
+  `permissions: contents: read`）。SBOM、签名、可复现构建与上游差异审查仍未接入。
 - Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
+
+## 0.1 红队利用能力（WAF 绕过 / GetShell）
+
+该能力会向目标发送可能改变状态、并可能建立会话的请求，因此按最严格的口径约束：
+
+- **默认关闭、显式开启、运行时可撤销**：设置键 `redteam_exploitation_enabled`，
+  缺省/非法/不可读一律为 `false`。不提供任何环境变量或隐藏开关来启用它。
+- **工具级 fail-closed**：开关、任务证据记录器、任务 scope、出站策略、状态变更
+  租约、证据写入任一缺失，工具报错并且**不发送任何请求**。
+- **证据记录与 `traffic_capture` 解耦**：红队动作的请求/响应作为**当前任务的
+  证据**记录到本地流量存储，无需也不得通过打开全局流量录制来实现。`traffic_capture`
+  的默认值条目不因本能力改动，仍是待操作者单独决策的阻断项。
+- **语义门槛**：响应差异只是 candidate；只有语义 oracle 明确 `confirmed` 才允许
+  标记成功。禁止把"响应不同""上传成功""反射参数"当作执行证据。
+- **反伪造**：`waf_profile` 与 `foothold` 是工具专属事实 subtype，`record_fact`
+  拒绝写入；开关开启时 getshell/RCE 类目标的 `prove_goal` 要求存在 active、
+  verified、未过期、scope 内的会话与对应 `execute_command` capability。
+- **命令策略**：破坏性、持久化、提权、批量收集与外联命令在发送前拒绝，不提供
+  绕过参数；需要时走 `ask_operator` 人工审批。
+- **不新增网络面**：不新增面板 HTTP 路由、不监听新端口、不引入外部指纹或回调服务。
+- **不做**：reverse/bind shell、隧道与代理、横向移动、持久化、凭据导出、
+  JSP/ASPX webshell、HTTP/2-3 绕过。详见 [docs/redteam-exploitation.md](docs/redteam-exploitation.md)。
 
 ## 1. 供应链与依赖
 

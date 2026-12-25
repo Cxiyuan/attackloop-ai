@@ -1,0 +1,121 @@
+# Self-owned CI for this repository. There is no upstream workflow and none is
+# pulled in: every action is pinned to a 40-character commit SHA, the token is
+# read-only, and nothing is published or uploaded.
+#
+# This job is the authoritative build and test result. A local `go build` or
+# `docker build` is not evidence; a green run here is.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # No telemetry anywhere in the build. The artifacts of this job never leave the
+  # runner.
+  NEXT_TELEMETRY_DISABLED: "1"
+  GOFLAGS: "-mod=readonly"
+  # Test-only secret, generated for this job. It is not a production credential
+  # and never leaves the runner.
+  ARTEX_SECRET_KEY: "9f2c6b1e4d8a7053c1e9b7d5a3f8062412ee7c5b9d1a0f3e6c8b2d4a7f9153cd"
+  ARTEX_PG_DSN: "postgresql://postgres:postgres@127.0.0.1:5432/artex?sslmode=disable"
+  # Tests must not reach the network through a proxy that is not configured.
+  ARTEX_UPDATE_CHECK: "0"
+
+jobs:
+  go:
+    name: go (fmt, vet, test)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        # Same pinned image and digest as docker-compose.yml; a floating tag would
+        # make the test result unreproducible.
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: artex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # actions/setup-go v5.1.0
+        uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          out="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$out" ]; then
+            echo "these files are not gofmt-clean:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        # One package at a time: the PostgreSQL test suites share a database
+        # server and serialize on an advisory lock.
+        run: go test -p 1 ./...
+
+  web:
+    name: web (typecheck, lint, unit, build)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        # actions/setup-node v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        # --ignore-scripts: no lifecycle script runs during the build.
+        run: npm ci --ignore-scripts
+
+      - name: Type check
+        run: npx --no-install tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: |
+          npm run test:reducers
+          npm run test:i18n
+
+      - name: Build
+        run: npm run build
