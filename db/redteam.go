@@ -64,6 +64,7 @@ type RedteamSession struct {
 	Method           string          `json:"method"`
 	Param            string          `json:"param,omitempty"`
 	Location         string          `json:"location,omitempty"`
+	RenderTemplate   string          `json:"render_template,omitempty"`
 	SeedExchangeID   string          `json:"seed_exchange_id"`
 	AuthExchangeID   string          `json:"auth_exchange_id,omitempty"`
 	MarkerHash       string          `json:"marker_hash"`
@@ -95,7 +96,7 @@ type RedteamSessionAction struct {
 }
 
 const redteamSessionCols = `id, task_id, exploration_id, COALESCE(intent_id,0), kind, state, host, url, method,
-COALESCE(param,''), COALESCE(location,''), seed_exchange_id, COALESCE(auth_exchange_id,''), marker_hash,
+COALESCE(param,''), COALESCE(location,''), COALESCE(render_template,''), seed_exchange_id, COALESCE(auth_exchange_id,''), marker_hash,
 verified_at, last_used_at, expires_at, cleanup, evidence_ids, COALESCE(capability_node_id,0), created_at, updated_at`
 
 func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
@@ -108,7 +109,7 @@ func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
 		capabilityNode sql.NullInt64
 	)
 	if err := rows.Scan(&s.ID, &s.TaskID, &s.ExplorationID, &s.IntentID, &s.Kind, &s.State, &s.Host, &s.URL,
-		&s.Method, &s.Param, &s.Location, &s.SeedExchangeID, &s.AuthExchangeID, &s.MarkerHash,
+		&s.Method, &s.Param, &s.Location, &s.RenderTemplate, &s.SeedExchangeID, &s.AuthExchangeID, &s.MarkerHash,
 		&verified, &lastUsed, &s.ExpiresAt, &cleanup, &evidenceIDs, &capabilityNode, &s.CreatedAt, &s.UpdatedAt); err != nil {
 		return nil, err
 	}
@@ -159,13 +160,13 @@ func (d *DB) CreateRedteamSession(ctx context.Context, s RedteamSession) (int64,
 	}
 	var id int64
 	err := d.QueryRowContext(ctx, `INSERT INTO redteam_sessions
-(task_id, exploration_id, intent_id, kind, state, host, url, method, param, location,
+(task_id, exploration_id, intent_id, kind, state, host, url, method, param, location, render_template,
  seed_exchange_id, auth_exchange_id, marker_hash, verified_at, last_used_at, expires_at,
  cleanup, evidence_ids, capability_node_id)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 RETURNING id`,
 		s.TaskID, s.ExplorationID, intent, s.Kind, s.State, s.Host, s.URL, s.Method, s.Param, s.Location,
-		s.SeedExchangeID, s.AuthExchangeID, s.MarkerHash, s.VerifiedAt, s.LastUsedAt, s.ExpiresAt,
+		s.RenderTemplate, s.SeedExchangeID, s.AuthExchangeID, s.MarkerHash, s.VerifiedAt, s.LastUsedAt, s.ExpiresAt,
 		string(cleanup), evidence, capability).Scan(&id)
 	if err != nil {
 		return 0, err

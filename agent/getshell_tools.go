@@ -317,6 +317,7 @@ func openCmdHTTP(ctx context.Context, t *ToolSet, handle *db.DB, reader accessEx
 		TaskID: taskID, ExplorationID: t.ts.ID(), IntentID: redteamIntent(ctx),
 		Kind: db.RedteamKindCmdHTTP, State: db.RedteamStateActive,
 		Host: host, URL: seed.URL, Method: seed.Method, Param: param, Location: place,
+		RenderTemplate: in.Template,
 		SeedExchangeID: seed.ID, AuthExchangeID: seed.ID,
 		MarkerHash: redteamHashHex([]byte(MarkerExpectedToken("marker"))),
 		ExpiresAt:  expires, EvidenceIDs: out.EvidenceIDs,
@@ -818,7 +819,17 @@ func getshellExecRequest(ctx context.Context, reader accessExchangeReader, traff
 	seed traffic.AccessExchange, command string) (getshellExecResult, error) {
 	switch sess.Kind {
 	case db.RedteamKindCmdHTTP:
-		req, err := traffic.WithProbeValue(seed, sess.Location, sess.Param, command)
+		// The command is rendered into the injection context the session was
+		// opened with ("127.0.0.1; {{CMD}}"), not substituted as a bare value:
+		// otherwise the application would never reach a command.
+		value := command
+		if strings.TrimSpace(sess.RenderTemplate) != "" {
+			if strings.Count(sess.RenderTemplate, "{{CMD}}") != 1 {
+				return getshellExecResult{}, errors.New("the session template is malformed; close the session and open a new one")
+			}
+			value = strings.Replace(sess.RenderTemplate, "{{CMD}}", command, 1)
+		}
+		req, err := traffic.WithProbeValue(seed, sess.Location, sess.Param, value)
 		if err != nil {
 			return getshellExecResult{}, fmt.Errorf("the command could not be placed in %q: %w", sess.Param, err)
 		}

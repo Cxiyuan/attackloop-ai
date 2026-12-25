@@ -167,7 +167,7 @@ func dbSession(store *db.ExplorationStore, taskID, kind, state string) db.Redtea
 		TaskID: taskID, ExplorationID: store.ID(), IntentID: 11,
 		Kind: kind, State: state,
 		Host: "127.0.0.1", URL: "http://127.0.0.1/x", Method: "GET",
-		Param: "host", Location: "query",
+		Param: "host", Location: "query", RenderTemplate: "127.0.0.1; {{CMD}}",
 		SeedExchangeID: "seed", AuthExchangeID: "seed",
 		MarkerHash: "deadbeef", VerifiedAt: &verified, ExpiresAt: now.Add(time.Hour),
 		Cleanup: []byte(`{}`),
