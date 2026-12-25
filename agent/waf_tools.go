@@ -17,15 +17,6 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const (
-	// wafBypassMaxRequests is the hard request budget of one waf_bypass call.
-	wafBypassMaxRequests = wire.MaxWAFVariants
-	// wafBypassConfirmDepth is how many candidates get a semantic oracle.
-	wafBypassConfirmDepth = 3
-	// wafBypassMaxTransportFailures stops a run after this many connection errors.
-	wafBypassMaxTransportFailures = 3
-)
-
 // wafEvidenceReader returns the traffic reader the red-team tools need.
 func wafEvidenceReader(ctx context.Context, rec WireRecorder) (accessExchangeReader, int64, error) {
 	reader, err := redteamAccessReader(rec)
@@ -104,19 +95,19 @@ type wafProfileInput struct {
 }
 
 type wafProfileOutput struct {
-	ProfileID       int64    `json:"profile_id,omitempty"`
-	Host            string   `json:"host"`
-	RouteKey        string   `json:"route_key"`
-	BlockKind       string   `json:"block_kind"`
-	BlockStatus     int      `json:"block_status,omitempty"`
-	VendorHints     []string `json:"vendor_hints,omitempty"`
-	Confidence      string   `json:"confidence"`
-	Fragment        string   `json:"fragment,omitempty"`
-	EvidenceIDs     []string `json:"evidence_ids"`
-	SuggestedFamily []string `json:"suggested_variants,omitempty"`
-	Backoff         bool     `json:"backoff,omitempty"`
-	WorthBypassing  bool     `json:"worth_bypassing"`
-	Note            string   `json:"note"`
+	ProfileID       int64            `json:"profile_id,omitempty"`
+	Host            string           `json:"host"`
+	RouteKey        string           `json:"route_key"`
+	BlockKind       string           `json:"block_kind"`
+	BlockStatus     int              `json:"block_status,omitempty"`
+	VendorHints     []string         `json:"vendor_hints,omitempty"`
+	Confidence      string           `json:"confidence"`
+	Fragment        string           `json:"fragment,omitempty"`
+	EvidenceIDs     []string         `json:"evidence_ids"`
+	SuggestedFamily []string         `json:"suggested_variants,omitempty"`
+	Backoff         bool             `json:"backoff,omitempty"`
+	WorthBypassing  bool             `json:"worth_bypassing"`
+	Note            string           `json:"note"`
 	Profiles        []map[string]any `json:"profiles,omitempty"`
 }
 
@@ -208,20 +199,20 @@ func runWAFProfile(ctx context.Context, t *ToolSet, in wafProfileInput) (*wafPro
 		out.Note = "a refusal was observed; run waf_bypass. A candidate still has to pass a semantic oracle."
 	}
 	payload := map[string]any{
-		"subtype":     db.FactSubtypeWAFProfile,
-		"host":        profile.Host,
-		"scheme":      profile.Scheme,
-		"port":        profile.Port,
-		"route_key":   profile.RouteKey,
-		"block_kind":  string(profile.BlockKind),
-		"block_status": profile.BlockStatus,
+		"subtype":            db.FactSubtypeWAFProfile,
+		"host":               profile.Host,
+		"scheme":             profile.Scheme,
+		"port":               profile.Port,
+		"route_key":          profile.RouteKey,
+		"block_kind":         string(profile.BlockKind),
+		"block_status":       profile.BlockStatus,
 		"block_signature":    profile.BlockSignature,
 		"baseline_signature": profile.BaselineSignature,
-		"confidence":  profile.Confidence,
-		"observed_at": redteamNowRFC3339(profile.ObservedAt),
-		"expires_at":  redteamNowRFC3339(profile.ExpiresAt),
-		"evidence_ids": profile.EvidenceIDs,
-		"seed_exchange_id": blocked.ID,
+		"confidence":         profile.Confidence,
+		"observed_at":        redteamNowRFC3339(profile.ObservedAt),
+		"expires_at":         redteamNowRFC3339(profile.ExpiresAt),
+		"evidence_ids":       profile.EvidenceIDs,
+		"seed_exchange_id":   blocked.ID,
 	}
 	if benign.ID != "" && benign.ID != blocked.ID {
 		payload["benign_exchange_id"] = benign.ID
@@ -239,6 +230,7 @@ func runWAFProfile(ctx context.Context, t *ToolSet, in wafProfileInput) (*wafPro
 	if profile.BlockKind == wire.WAFBlockNone {
 		summary = fmt.Sprintf("WAF profile %s %s: no block observed", profile.Host, profile.RouteKey)
 	}
+	payload["summary"] = summary
 	id, err := t.ts.AddNode(db.KindFact, payload, 0, "confirmed", t.worker, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the profile could not be recorded: %w", err)
@@ -281,9 +273,16 @@ func wafProfilesList(t *ToolSet, in wafProfileInput) (*wafProfileOutput, error) 
 			continue
 		}
 		entry := map[string]any{"id": n.ID}
-		for _, key := range []string{"host", "route_key", "block_kind", "block_status", "vendor_hints", "confidence", "observed_at", "expires_at", "evidence_ids"} {
+		for _, key := range []string{"host", "route_key", "block_kind", "block_status", "vendor_hints", "confidence", "observed_at", "expires_at", "evidence_ids", "supersedes"} {
 			if v, ok := p[key]; ok {
 				entry[key] = v
+			}
+		}
+		// A profile past its TTL is shown but marked: the bypass run refuses it and
+		// the planner must re-classify instead of reusing a stale reading.
+		if expires, ok := p["expires_at"].(string); ok && strings.TrimSpace(expires) != "" {
+			if at, perr := time.Parse(time.RFC3339, expires); perr == nil && time.Now().After(at) {
+				entry["expired"] = true
 			}
 		}
 		out.Profiles = append(out.Profiles, entry)

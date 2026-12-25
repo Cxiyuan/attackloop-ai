@@ -37,7 +37,7 @@ func workerRedteamBlock(enabled bool) string {
 		"- WAF: first `waf_profile` on a recorded exchange that was refused, so the block kind and vendor hints are read from the actual response. Then `waf_bypass`. A response that merely differs from the blocked one is a **candidate**, not a bypass: only `semantic_verified=true` from a semantic oracle is evidence. 响应不同 ≠ 绕过. On `rate_limited`, back off; never loop payload variants through curl.\n" +
 		"- GetShell: `getshell_open` verifies with a command marker before it opens anything. Prefer `kind=cmd_http` on a confirmed command injection; `kind=webshell_http` only when an upload is already confirmed to land in an executable location. A reflected input is `reflected_only` and never a shell.\n" +
 		"- `getshell_exec` runs one bounded command on the opened session. Destructive, persistence, privilege-escalation and outbound-exfiltration commands are refused before anything is sent; use `ask_operator` for those instead of trying to work around the refusal.\n" +
-		"- `getshell_close` cleans up. Always close a session you opened: a live session is state on the target. Cleanup failures are reported to the operator.\n" +
+		"- `getshell_close` 清理 (cleans up). Always close a session you opened: a live session is state on the target. Cleanup failures are reported to the operator.\n" +
 		"- Scope: only the task's declared hosts. Never use Bash, curl or a custom script to reach a target host outside the scope, and never bypass the tool gate.\n"
 }
 

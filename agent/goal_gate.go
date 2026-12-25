@@ -110,12 +110,18 @@ func (t *ToolSet) validateGoalProof(ctx context.Context, goal, evidence *db.Node
 }
 
 // footholdGoalRefusal refuses a command-execution goal that no live foothold
-// proves. It applies only while red-team exploitation is enabled for the run:
-// that is when getshell_open exists, so it is also when a structured session —
-// not text — is the only accepted proof. With the switch off there is no
-// GetShell tool, and the existing evidence rules stand.
+// proves. It applies while the red-team switch is on: that is when getshell_open
+// exists, so it is also when a structured session — not text — is the only
+// accepted proof. With the switch off there is no GetShell tool, and the existing
+// evidence rules stand.
+//
+// The check is keyed on the switch alone, never on RedteamEnabledFrom: that
+// helper also requires a working recorder, so a switch that is on while evidence
+// storage is broken would otherwise skip the strict check and let text prove a
+// shell — exactly when every tool fails closed.
 func (t *ToolSet) footholdGoalRefusal(ctx context.Context, goal *db.Node) string {
-	if !RedteamEnabledFrom(ctx) {
+	rt := RedteamRuntimeFrom(ctx)
+	if rt == nil || !rt.Enabled() {
 		return ""
 	}
 	var g struct {
@@ -127,7 +133,10 @@ func (t *ToolSet) footholdGoalRefusal(ctx context.Context, goal *db.Node) string
 	}
 	const hint = " Only a verified foothold from getshell_open proves it: text, a bypass candidate, a reflected parameter or a successful upload does not."
 	if t == nil || t.ts == nil {
-		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution and the foothold checker is unavailable, so nothing can prove it.", goal.ID) + hint
+		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution, red-team exploitation is on, and the foothold checker is unavailable (no exploration graph), so nothing can prove it.", goal.ID) + hint
+	}
+	if rt.Recorder() == nil {
+		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution, red-team exploitation is on, but task evidence storage is unavailable, so no foothold can be verified.", goal.ID) + hint
 	}
 	if ok, why := t.hasLiveFoothold(ctx); !ok {
 		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution and %s.", goal.ID, why) + hint

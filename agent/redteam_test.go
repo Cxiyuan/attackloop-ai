@@ -32,14 +32,6 @@ func redteamContextFor(rt RedteamRuntime) context.Context {
 	return ctx
 }
 
-func toolNameSet(tools []actool.CoreTool) map[string]bool {
-	out := make(map[string]bool, len(tools))
-	for _, tool := range tools {
-		out[tool.Name()] = true
-	}
-	return out
-}
-
 // With the switch off, no red-team tool is advertised at all — not even a
 // disabled stub.
 func TestRedteamToolsAbsentWhenSwitchOff(t *testing.T) {
@@ -78,8 +70,10 @@ func TestRedteamToolSplitBetweenWorkerAndPlanner(t *testing.T) {
 			t.Fatalf("worker is missing %s", tool)
 		}
 	}
-	if !worker[toolGetShellList] || !worker[toolWAFProfileList] {
-		t.Fatalf("worker perception tools missing: %v", worker)
+	// The worker reads its own sessions; waf_profile with action=list covers the
+	// profiles, so a worker does not need the planner-only waf_profile_list.
+	if !worker[toolGetShellList] {
+		t.Fatalf("worker is missing %s: %v", toolGetShellList, worker)
 	}
 	planner := toolNameSet(withRedteamTools(ctx, tsx, nil, false))
 	for _, tool := range redteamExecToolNames {

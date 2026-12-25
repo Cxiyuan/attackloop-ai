@@ -13,9 +13,9 @@ import (
 // the payload semantics the application (not the WAF) will parse.
 type WAFVariantMeta struct {
 	Name         string   `json:"name"`
-	Family       string   `json:"family"`       // charset | content_type | json | chunked | multipart | hpp
-	AppliesTo    []string `json:"applies_to"`   // form | json | multipart | any
-	Risk         string   `json:"risk"`         // low | medium
+	Family       string   `json:"family"`     // charset | content_type | json | chunked | multipart | hpp
+	AppliesTo    []string `json:"applies_to"` // form | json | multipart | any
+	Risk         string   `json:"risk"`       // low | medium
 	SemanticSafe bool     `json:"semantic_safe"`
 	Description  string   `json:"description"`
 }
@@ -189,7 +189,7 @@ var wafSQLKeywords = map[string]bool{
 }
 
 var (
-	wafSpaceRunRe   = regexp.MustCompile(`[ \t]+`)
+	wafSpaceRunRe    = regexp.MustCompile(`[ \t]+`)
 	wafKeywordWordRe = regexp.MustCompile(`(?i)\b[a-z_]+\b`)
 )
 
@@ -215,9 +215,11 @@ func ApplyWAFPayloadTamper(name, value string) (string, error) {
 	case "sqli_urlencode_once":
 		return wafPercentEncodeOnce(value), nil
 	case "sqli_space_tab":
-		return strings.ReplaceAll(value, " ", "%09"), nil
+		// A literal tab: the parameter encoder turns it into %09 exactly once.
+		// Writing "%09" here would be encoded again to %2509.
+		return strings.ReplaceAll(value, " ", "\t"), nil
 	case "sqli_space_newline":
-		return strings.ReplaceAll(value, " ", "%0a"), nil
+		return strings.ReplaceAll(value, " ", "\n"), nil
 	case "cmd_sep_newline", "cmd_sep_crlf", "cmd_sep_pipe", "cmd_sep_or", "cmd_sep_and":
 		prefix, command, err := wafSplitCommandValue(value)
 		if err != nil {

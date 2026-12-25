@@ -155,6 +155,15 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	}
 	profile := wafProfileFromExchanges(benign, blocked)
 
+	out := &wafBypassOutput{Candidates: []wafCandidate{}, EvidenceIDs: []string{}}
+	// AC-WAF-05: a profile that does not show a refusal is not a bypass target.
+	// Nothing is sent and no variant is compiled.
+	if !profile.Blocked() {
+		out.Stopped = "no_block_observed"
+		out.Note = "the recorded exchange does not show a WAF refusal (block_kind=" + string(profile.BlockKind) + "); no variant was sent"
+		return out, nil
+	}
+
 	budget := in.MaxRequests
 	if budget <= 0 || budget > wafBypassMaxRequests {
 		budget = wafBypassMaxRequests
@@ -178,7 +187,9 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	}
 
 	sender := newRedteamSender(ctx, toolWAFBypass, blocked)
-	out := &wafBypassOutput{Candidates: []wafCandidate{}, EvidenceIDs: []string{}}
+	// The budget is enforced inside the sender, before every send, so no oracle
+	// can overrun it.
+	sender.limit(budget)
 
 	// Calibration: confirm the refusal still reproduces before spending budget on
 	// transforms.
@@ -223,7 +234,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	if mode == "protocol" || mode == "combined" {
 		variants := in.Variants
 		if len(variants) == 0 {
-			variants = wire.RecommendedWAFVariants(profile, string(wire.WAFBodyKindFor(wafRequestOf(blocked))))
+			variants = wafPreferredVariants(t, in.ProfileID, profile, blocked)
 		}
 		if len(variants) > wire.MaxWAFVariants {
 			variants = variants[:wire.MaxWAFVariants]
@@ -273,7 +284,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	if (mode == "payload" || mode == "combined") && out.Stopped == "" {
 		tampers := in.Tampers
 		if len(tampers) == 0 {
-			tampers = wafDefaultTampersFor(in.Verify.Type)
+			tampers = wafPreferredTampers(t, in.ProfileID, in.Verify.Type)
 		}
 		for _, tamper := range tampers {
 			if sender.sent() >= budget || sender.stopped() != "" {
@@ -452,6 +463,7 @@ func wafProfileExchanges(t *ToolSet, profileID int64) (blockedID, benignID strin
 		SeedExchangeID   string   `json:"seed_exchange_id"`
 		BenignExchangeID string   `json:"benign_exchange_id"`
 		EvidenceIDs      []string `json:"evidence_ids"`
+		ExpiresAt        string   `json:"expires_at"`
 	}
 	if json.Unmarshal(n.Payload, &p) != nil {
 		return "", "", fmt.Errorf("profile_id %d is not a waf_profile fact", profileID)
@@ -465,6 +477,11 @@ func wafProfileExchanges(t *ToolSet, profileID int64) (blockedID, benignID strin
 	}
 	if blockedID == "" {
 		return "", "", fmt.Errorf("profile_id %d has no exchange to work on", profileID)
+	}
+	if expires := strings.TrimSpace(p.ExpiresAt); expires != "" {
+		if at, perr := time.Parse(time.RFC3339, expires); perr == nil && time.Now().After(at) {
+			return "", "", fmt.Errorf("profile_id %d expired at %s; run %s again on a fresh refusal", profileID, expires, toolWAFProfile)
+		}
 	}
 	return blockedID, strings.TrimSpace(p.BenignExchangeID), nil
 }
@@ -484,8 +501,8 @@ func validateWAFVerifySpec(v wafVerifySpec) error {
 			return errors.New("verify.template needs {delay} or {delay_ms} for sqli_timing")
 		}
 	case "cmd_marker":
-		if strings.Count(v.Template, "{{CMD}}") != 1 {
-			return errors.New("verify.template has to contain exactly one {{CMD}} for cmd_marker")
+		if category, reason := redteamTemplateRefusal(v.Template); category != "" {
+			return fmt.Errorf("verify.template refused by policy (%s): %s", category, reason)
 		}
 	default:
 		return fmt.Errorf("unknown verify.type %q: use sqli_boolean, sqli_timing or cmd_marker", v.Type)
@@ -504,10 +521,18 @@ func wafDefaultTampersFor(oracleType string) []string {
 }
 
 // wafRefusalReproduces reports whether the calibration answer is still a refusal.
+// wafRefusalReproduces reports whether the calibration answer is still the same
+// refusal the profile recorded. A bare 503 is not a refusal: it counts only when
+// the profile already classified it as a challenge or a rate limit.
 func wafRefusalReproduces(answer traffic.AccessAnswer, profile wire.WAFProfile, blocked traffic.AccessExchange) bool {
+	if !profile.Blocked() && profile.BlockKind != wire.WAFBlockRateLimited {
+		return false
+	}
 	switch answer.Status {
-	case 403, 406, 429, 503:
+	case 403, 406, 429:
 		return true
+	case 503:
+		return profile.BlockKind == wire.WAFBlockChallenge || profile.BlockKind == wire.WAFBlockRateLimited
 	}
 	if profile.BlockSignature != "" && wafObservedSignatureOfAnswer(answer) == profile.BlockSignature {
 		return true
@@ -525,12 +550,84 @@ func wafObservedSignatureOfAnswer(answer traffic.AccessAnswer) string {
 
 func wafBypassStopReason(sender *redteamSender, budget int) string {
 	switch {
-	case sender.sent() >= budget:
+	case sender.exhausted():
 		return "budget"
 	case sender.stopped() != "":
 		return sender.stopped()
 	}
 	return ""
+}
+
+// wafConfirmedTransforms reads the variants and tampers a previous run already
+// verified for this profile, so a repeat run spends fewer requests.
+func wafConfirmedTransforms(t *ToolSet, profileID int64) (variants, tampers []string) {
+	if t == nil || t.ts == nil || profileID <= 0 {
+		return nil, nil
+	}
+	n, err := t.ts.GetNode(profileID)
+	if err != nil || n == nil {
+		return nil, nil
+	}
+	var p struct {
+		Confirmed []struct {
+			Variant string `json:"variant"`
+			Tamper  string `json:"tamper"`
+		} `json:"confirmed_transforms"`
+	}
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return nil, nil
+	}
+	for _, c := range p.Confirmed {
+		if v := strings.TrimSpace(c.Variant); v != "" {
+			variants = append(variants, v)
+		}
+		if tp := strings.TrimSpace(c.Tamper); tp != "" {
+			tampers = append(tampers, tp)
+		}
+	}
+	return variants, tampers
+}
+
+// wafPreferredVariants puts the previously confirmed variants first, then the
+// ones the profile recommends, without duplicates.
+func wafPreferredVariants(t *ToolSet, profileID int64, profile wire.WAFProfile, blocked traffic.AccessExchange) []string {
+	confirmed, _ := wafConfirmedTransforms(t, profileID)
+	out := make([]string, 0, len(confirmed)+4)
+	seen := map[string]bool{}
+	add := func(names []string) {
+		for _, name := range names {
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	add(confirmed)
+	add(wire.RecommendedWAFVariants(profile, string(wire.WAFBodyKindFor(wafRequestOf(blocked)))))
+	if len(out) > wire.MaxWAFVariants {
+		out = out[:wire.MaxWAFVariants]
+	}
+	return out
+}
+
+// wafPreferredTampers puts the previously confirmed tampers first.
+func wafPreferredTampers(t *ToolSet, profileID int64, oracleType string) []string {
+	_, confirmed := wafConfirmedTransforms(t, profileID)
+	defaults := wafDefaultTampersFor(oracleType)
+	if len(confirmed) == 0 {
+		return defaults
+	}
+	out := make([]string, 0, len(confirmed)+len(defaults))
+	seen := map[string]bool{}
+	for _, name := range append(append([]string{}, confirmed...), defaults...) {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // --- semantic oracles ---
@@ -595,7 +692,11 @@ func runWAFOracle(sender *redteamSender, blocked, benign traffic.AccessExchange,
 		oracle.in, oracle.param = place, spec.Param
 		verdict := runCommandMarker(
 			func(outNonce, inNonce string) (string, error) {
-				return strings.Replace(spec.Template, "{{CMD}}", MarkerShellCommand(outNonce, inNonce), 1), nil
+				rendered := strings.Replace(spec.Template, "{{CMD}}", MarkerShellCommand(outNonce, inNonce), 1)
+				if category, reason := redteamRenderedRefusal(rendered); category != "" {
+					return "", fmt.Errorf("the rendered command was refused by policy (%s): %s", category, reason)
+				}
+				return rendered, nil
 			},
 			func(_ int, rendered string) (traffic.AccessAnswer, string, error) {
 				return oracle.send(rendered)

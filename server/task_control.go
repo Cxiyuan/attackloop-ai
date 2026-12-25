@@ -163,26 +163,52 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 }
 
 // redteamCleanupTask settles the GetShell sessions of a task that is being
-// paused, stopped or deleted. A cmd_http session has no artifact and is closed;
-// a webshell session is recorded as cleanup_failed with an operator-visible
-// residue note, because a teardown request would need the task scope that the
-// control operation no longer has. Nothing is reported as cleaned unless it was.
+// paused, stopped or deleted.
+//
+// It runs whatever the exploitation switch says now: a session that exists is
+// state on the target and must be settled. The task's own scope context is used
+// for the teardown request; when that context is unavailable the session is
+// recorded as cleanup_failed with an operator-visible residue note instead of a
+// claim that it was cleaned.
 func (s *Server) redteamCleanupTask(taskID string) {
 	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
-	if !s.m.RedteamExploitationEnabled() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if s.engine != nil {
+		ctx = s.engine.withTaskSandbox(ctx, taskID)
+	}
+	var rec agent.WireRecorder
+	if s.m.traffic != nil {
+		rec = s.m.traffic
+	}
+	closed, failed, note := agent.RedteamSettleTask(ctx, s.m.pg, rec, taskID, 10*time.Second)
+	if failed == 0 && note == "" {
+		return
+	}
+	slog.Warn("[redteam] task session settlement incomplete", "task", taskID, "closed", closed, "failed", failed, "note", note)
+	if _, err := s.m.pg.InsertLogContext(ctx, "warn", "redteam", fmt.Sprintf("task %s: %s", taskID, note)); err != nil {
+		slog.Warn("[redteam] residue note could not be written to the log", "task", taskID, "err", err)
+	}
+}
+
+// redteamSettleAllTasks settles every task that still holds an active session.
+// It is the switch-off path: once the tools are revoked the operator can no
+// longer close a session, so every session must be settled here and now.
+func (s *Server) redteamSettleAllTasks() {
+	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	closed, failed, note := agent.RedteamTaskCleanup(ctx, s.m.pg, taskID, 10*time.Second)
-	if failed == 0 && note == "" {
+	taskIDs, err := s.m.pg.RedteamTasksWithActiveSessions(ctx)
+	if err != nil {
+		slog.Warn("[redteam] active sessions could not be listed", "err", err)
 		return
 	}
-	slog.Warn("[redteam] task session cleanup incomplete", "task", taskID, "closed", closed, "failed", failed, "note", note)
-	if _, err := s.m.pg.InsertLogContext(ctx, "warn", "redteam", fmt.Sprintf("task %s: %s", taskID, note)); err != nil {
-		slog.Warn("[redteam] residue note could not be written to the log", "task", taskID, "err", err)
+	for _, id := range taskIDs {
+		s.redteamCleanupTask(id)
 	}
 }
 

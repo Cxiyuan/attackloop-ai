@@ -81,23 +81,30 @@ type RedteamSession struct {
 // RedteamSessionAction is one audit row for a session. Only digests and lengths
 // of the command and the output are stored.
 type RedteamSessionAction struct {
-	ID            int64    `json:"id"`
-	SessionID     int64    `json:"session_id"`
-	TaskID        string   `json:"task_id"`
-	IntentID      int64    `json:"intent_id,omitempty"`
-	Action        string   `json:"action"`
-	CommandSHA256 string   `json:"command_sha256,omitempty"`
-	CommandLen    int      `json:"command_len,omitempty"`
-	OutputSHA256  string   `json:"output_sha256,omitempty"`
-	OutputLen     int      `json:"output_len,omitempty"`
-	Status        string   `json:"status"`
-	ExchangeIDs   []string `json:"exchange_ids"`
+	ID            int64     `json:"id"`
+	SessionID     int64     `json:"session_id"`
+	TaskID        string    `json:"task_id"`
+	IntentID      int64     `json:"intent_id,omitempty"`
+	Action        string    `json:"action"`
+	CommandSHA256 string    `json:"command_sha256,omitempty"`
+	CommandLen    int       `json:"command_len,omitempty"`
+	OutputSHA256  string    `json:"output_sha256,omitempty"`
+	OutputLen     int       `json:"output_len,omitempty"`
+	Status        string    `json:"status"`
+	ExchangeIDs   []string  `json:"exchange_ids"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+// redteamEvidenceSep joins evidence_ids for transport. Exchange ids are
+// "<unix>-<seq>", so a comma cannot occur inside one.
+const redteamEvidenceSep = ","
+
+// redteamSessionCols flattens text[] columns to text: the pgx stdlib driver has
+// no database/sql Scan target for arrays (see db/skill_usage.go), so reading
+// evidence_ids as []string would fail on every row.
 const redteamSessionCols = `id, task_id, exploration_id, COALESCE(intent_id,0), kind, state, host, url, method,
 COALESCE(param,''), COALESCE(location,''), COALESCE(render_template,''), seed_exchange_id, COALESCE(auth_exchange_id,''), marker_hash,
-verified_at, last_used_at, expires_at, cleanup, evidence_ids, COALESCE(capability_node_id,0), created_at, updated_at`
+verified_at, last_used_at, expires_at, cleanup, COALESCE(array_to_string(evidence_ids, ','), ''), COALESCE(capability_node_id,0), created_at, updated_at`
 
 func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
 	var (
@@ -105,7 +112,7 @@ func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
 		verified       sql.NullTime
 		lastUsed       sql.NullTime
 		cleanup        []byte
-		evidenceIDs    []string
+		evidenceIDs    string
 		capabilityNode sql.NullInt64
 	)
 	if err := rows.Scan(&s.ID, &s.TaskID, &s.ExplorationID, &s.IntentID, &s.Kind, &s.State, &s.Host, &s.URL,
@@ -127,11 +134,36 @@ func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
 	if len(cleanup) > 0 {
 		s.Cleanup = json.RawMessage(cleanup)
 	}
-	if evidenceIDs == nil {
-		evidenceIDs = []string{}
-	}
-	s.EvidenceIDs = evidenceIDs
+	s.EvidenceIDs = splitRedteamEvidence(evidenceIDs)
 	return &s, nil
+}
+
+// joinRedteamEvidence flattens ids for a text[] parameter.
+func joinRedteamEvidence(ids []string) string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return strings.Join(out, redteamEvidenceSep)
+}
+
+// splitRedteamEvidence parses the flattened form; an empty value is an empty
+// slice, never nil, so callers can serialise it without a special case.
+func splitRedteamEvidence(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []string{}
+	}
+	parts := strings.Split(raw, redteamEvidenceSep)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // CreateRedteamSession inserts one verified session and returns its id.
@@ -163,11 +195,12 @@ func (d *DB) CreateRedteamSession(ctx context.Context, s RedteamSession) (int64,
 (task_id, exploration_id, intent_id, kind, state, host, url, method, param, location, render_template,
  seed_exchange_id, auth_exchange_id, marker_hash, verified_at, last_used_at, expires_at,
  cleanup, evidence_ids, capability_node_id)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+       CASE WHEN $19 = '' THEN '{}'::text[] ELSE string_to_array($19, ',') END, $20)
 RETURNING id`,
 		s.TaskID, s.ExplorationID, intent, s.Kind, s.State, s.Host, s.URL, s.Method, s.Param, s.Location,
 		s.RenderTemplate, s.SeedExchangeID, s.AuthExchangeID, s.MarkerHash, s.VerifiedAt, s.LastUsedAt, s.ExpiresAt,
-		string(cleanup), evidence, capability).Scan(&id)
+		string(cleanup), joinRedteamEvidence(evidence), capability).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -300,8 +333,9 @@ func (d *DB) AppendRedteamSessionEvidence(ctx context.Context, id int64, ids []s
 		return nil
 	}
 	_, err := d.ExecContext(ctx, `UPDATE redteam_sessions
-SET evidence_ids = (SELECT ARRAY(SELECT DISTINCT unnest(evidence_ids || $2::text[]))), updated_at=now()
-WHERE id=$1`, id, ids)
+SET evidence_ids = (SELECT ARRAY(SELECT DISTINCT unnest(evidence_ids ||
+      CASE WHEN $2 = '' THEN '{}'::text[] ELSE string_to_array($2, ',') END))), updated_at=now()
+WHERE id=$1`, id, joinRedteamEvidence(ids))
 	return err
 }
 
@@ -320,8 +354,10 @@ func (d *DB) AddRedteamSessionAction(ctx context.Context, a RedteamSessionAction
 	var id int64
 	err := d.QueryRowContext(ctx, `INSERT INTO redteam_session_actions
 (session_id, task_id, intent_id, action, command_sha256, command_len, output_sha256, output_len, status, exchange_ids)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-		a.SessionID, a.TaskID, intent, a.Action, a.CommandSHA256, a.CommandLen, a.OutputSHA256, a.OutputLen, a.Status, a.ExchangeIDs).Scan(&id)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,
+       CASE WHEN $10 = '' THEN '{}'::text[] ELSE string_to_array($10, ',') END) RETURNING id`,
+		a.SessionID, a.TaskID, intent, a.Action, a.CommandSHA256, a.CommandLen, a.OutputSHA256, a.OutputLen, a.Status,
+		joinRedteamEvidence(a.ExchangeIDs)).Scan(&id)
 	return id, err
 }
 
@@ -403,6 +439,28 @@ func (s *ExplorationStore) RedteamSessions(ctx context.Context, states []string,
 			return nil, err
 		}
 		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// RedteamTasksWithActiveSessions lists the task attributions that still hold an
+// active session. The switch-off path uses it to settle every task.
+func (d *DB) RedteamTasksWithActiveSessions(ctx context.Context) ([]string, error) {
+	if d == nil {
+		return nil, errors.New("database unavailable")
+	}
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT task_id FROM redteam_sessions WHERE state='active' ORDER BY task_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }

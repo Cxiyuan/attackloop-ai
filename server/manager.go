@@ -446,7 +446,7 @@ func (m *Manager) notifyTerminal(taskID string) {
 
 // Settings keys the UI toggles at runtime.
 const (
-	settingTrafficCapture      = "traffic_capture"
+	settingTrafficCapture = "traffic_capture"
 	// settingRedteamExploitation gates the WAF-bypass and GetShell tools. Off by
 	// default and fail-closed: a missing, unreadable or invalid value is false.
 	settingRedteamExploitation = "redteam_exploitation_enabled"
@@ -931,20 +931,20 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, kee
 // rows without an in-memory copy; each other field is saved and then applied.
 // nil = unchanged: the row is not written, so a concurrent save of it is kept.
 type settingsUpdate struct {
-	values           map[string]string
-	concurrencyOn    *bool
-	concurrencyLimit *int
-	noise            *egress.Profile
-	llmRecord        *bool
-	trafficCapture   *bool
+	values              map[string]string
+	concurrencyOn       *bool
+	concurrencyLimit    *int
+	noise               *egress.Profile
+	llmRecord           *bool
+	trafficCapture      *bool
 	redteamExploitation *bool
-	globalProxy      *string // validated by the caller, see SetGlobalProxy
-	webSearchOn      *bool
-	webSearchBackend *string
-	braveKey         *string
-	tavilyKey        *string
-	keenableKey      *string
-	webSearchProxy   *string
+	globalProxy         *string // validated by the caller, see SetGlobalProxy
+	webSearchOn         *bool
+	webSearchBackend    *string
+	braveKey            *string
+	tavilyKey           *string
+	keenableKey         *string
+	webSearchProxy      *string
 }
 
 // settingsBeforeSaveLockHook is an optional test hook invoked in saveSettings

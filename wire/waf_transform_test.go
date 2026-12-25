@@ -30,8 +30,10 @@ func TestWAFVariantRegistryCoversDefaults(t *testing.T) {
 		if meta.Family == "" || len(meta.AppliesTo) == 0 || meta.Risk == "" || meta.Description == "" {
 			t.Fatalf("%q has incomplete metadata: %+v", name, meta)
 		}
-		if !meta.SemanticSafe {
-			t.Fatalf("%q claims to change payload semantics", name)
+		// HPP duplicates a parameter, which does change what the application sees;
+		// every other protocol variant only changes the encoding or the framing.
+		if wantMutable := meta.Family == "hpp"; meta.SemanticSafe == wantMutable {
+			t.Fatalf("%q has SemanticSafe=%v for family %q", name, meta.SemanticSafe, meta.Family)
 		}
 	}
 }
@@ -67,13 +69,12 @@ func TestApplyWAFProtocolVariantRefusesRawWire(t *testing.T) {
 // A variant that cannot be applied to the request shape reports an error instead
 // of silently sending something else.
 func TestApplyWAFProtocolVariantReportsInapplicable(t *testing.T) {
-	req := formRequest("q=1")
-	// HPP needs a benign/blocked difference; using the request as its own
-	// baseline has none.
-	if _, err := ApplyWAFProtocolVariant(WAFHPPQueryBenignFirst, req); err == nil {
+	// A multipart variant cannot be compiled for a urlencoded form body: the
+	// caller must be told, not silently sent something else.
+	if _, err := ApplyWAFProtocolVariant(WAFMultipartQuotedBoundary, formRequest("q=1")); err == nil {
 		t.Fatal("an inapplicable variant must be reported, not dropped")
 	}
-	if _, err := ApplyWAFProtocolVariant("not_a_variant", req); err == nil {
+	if _, err := ApplyWAFProtocolVariant("not_a_variant", formRequest("q=1")); err == nil {
 		t.Fatal("an unknown variant must be reported")
 	}
 }

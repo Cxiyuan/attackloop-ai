@@ -18,6 +18,58 @@ import (
 // redteamTimeoutMS is the per-request timeout of a red-team tool request.
 const redteamTimeoutMS = 15_000
 
+// Delivery failure kinds. A caller must never mark a session unhealthy for a
+// failure that sent nothing: only transport, recording and budget failures say
+// something about the session itself.
+const (
+	redteamFailurePolicy      = "policy"       // the target gate or the egress policy refused it
+	redteamFailureLease       = "lease"        // the host mutation lease is held elsewhere
+	redteamFailureNotSent     = "not_sent"     // the sender stopped before sending
+	redteamFailureNotRecorded = "not_recorded" // evidence could not be written
+	redteamFailureTransport   = "transport"    // the connection failed
+	redteamFailureIncomplete  = "incomplete"   // the answer was cut short
+	redteamFailureRateLimited = "rate_limited" // a rate limit or bot check answered
+	redteamFailureBudget      = "budget"       // the request budget is exhausted
+)
+
+// redteamError carries the failure kind beside the message.
+type redteamError struct {
+	Kind string
+	Err  error
+}
+
+func (e *redteamError) Error() string { return e.Err.Error() }
+
+func (e *redteamError) Unwrap() error { return e.Err }
+
+// redteamFailureKind returns the kind of a red-team failure, "" when it is not
+// one.
+func redteamFailureKind(err error) string {
+	var re *redteamError
+	if errors.As(err, &re) {
+		return re.Kind
+	}
+	return ""
+}
+
+// redteamSessionUnhealthy reports whether this failure means the session can no
+// longer be used. A policy or lease refusal sent nothing, so the session is
+// still healthy.
+func redteamSessionUnhealthy(kind string) bool {
+	switch kind {
+	case redteamFailureTransport, redteamFailureNotRecorded, redteamFailureIncomplete:
+		return true
+	}
+	return false
+}
+
+func newRedteamFailure(kind string, err error) error {
+	if err == nil {
+		err = errors.New(kind)
+	}
+	return &redteamError{Kind: kind, Err: err}
+}
+
 // redteamSender sends requests derived from one recorded exchange: it reuses
 // that exchange's carried headers and credentials, sends under the task egress
 // policy and mutation lease, and records every response through the red-team
@@ -27,6 +79,9 @@ type redteamSender struct {
 	tool   string
 	base   traffic.AccessExchange
 	sender *authMatrixSender
+	// budget caps the requests this sender may put on the wire. 0 = unlimited.
+	// The cap is enforced here, before each send, so no oracle can overrun it.
+	budget int
 }
 
 // newRedteamSender binds a sender to a recorded exchange of this task.
@@ -37,6 +92,14 @@ func newRedteamSender(ctx context.Context, tool string, base traffic.AccessExcha
 		base:   base,
 		sender: &authMatrixSender{ctx: ctx, tool: tool},
 	}
+}
+
+// limit sets the request budget.
+func (s *redteamSender) limit(n int) { s.budget = n }
+
+// exhausted reports whether the budget is used up.
+func (s *redteamSender) exhausted() bool {
+	return s.budget > 0 && s.sender.sent >= s.budget
 }
 
 // origin is the scheme://host:port the seed exchange belongs to.
@@ -68,18 +131,37 @@ func (s *redteamSender) request(x traffic.AccessExchange) (wire.RawHTTPRequest, 
 // then sends it under the task mutation lease and records it. mutation marks a
 // request that changes target state, which takes the host lease.
 func (s *redteamSender) deliver(req wire.RawHTTPRequest, mutation bool) (traffic.AccessAnswer, authMatrixAnswer, error) {
+	if s.exhausted() {
+		return traffic.AccessAnswer{}, authMatrixAnswer{Error: redteamFailureBudget},
+			newRedteamFailure(redteamFailureBudget, fmt.Errorf("%s: the request budget of %d is exhausted", s.tool, s.budget))
+	}
 	if err := validateWireRequests(s.ctx, s.tool, []wire.RawHTTPRequest{req}); err != nil {
-		return traffic.AccessAnswer{}, authMatrixAnswer{Error: "blocked_by_policy"}, err
+		return traffic.AccessAnswer{}, authMatrixAnswer{Error: redteamFailurePolicy},
+			newRedteamFailure(redteamFailurePolicy, err)
 	}
 	if err := intercept.CheckStatefulTool(s.ctx, s.tool, nil, req.URL, req.Method); err != nil {
-		return traffic.AccessAnswer{}, authMatrixAnswer{Error: "not_sent"}, err
+		return traffic.AccessAnswer{}, authMatrixAnswer{Error: redteamFailureLease},
+			newRedteamFailure(redteamFailureLease, err)
 	}
 	answer, shown := s.sender.deliver(req, mutation)
 	if shown.Error != "" {
-		return answer, shown, fmt.Errorf("%s: the request was not completed (%s)", s.tool, shown.Error)
+		kind := redteamFailureTransport
+		switch shown.Error {
+		case "blocked_by_policy":
+			kind = redteamFailurePolicy
+		case "not_sent":
+			kind = redteamFailureNotSent
+		case "not_recorded":
+			kind = redteamFailureNotRecorded
+		case "login_held":
+			kind = redteamFailureLease
+		case "rate_limit_or_bot_check":
+			kind = redteamFailureRateLimited
+		}
+		return answer, shown, newRedteamFailure(kind, fmt.Errorf("%s: the request was not completed (%s)", s.tool, shown.Error))
 	}
 	if !answer.Whole {
-		return answer, shown, fmt.Errorf("%s: the response was cut short", s.tool)
+		return answer, shown, newRedteamFailure(redteamFailureIncomplete, fmt.Errorf("%s: the response was cut short", s.tool))
 	}
 	return answer, shown, nil
 }
@@ -129,11 +211,12 @@ func MarkerExpectedToken(outNonce string) string {
 
 // MarkerVerdict values. Only confirmed proves that a command ran.
 const (
-	MarkerConfirmed      = "confirmed"
-	MarkerReflectedOnly  = "reflected_only"
-	MarkerNoOutput       = "no_output"
-	MarkerInconclusive   = "inconclusive"
-	MarkerNotSent        = "not_sent"
+	MarkerConfirmed     = "confirmed"
+	MarkerReflectedOnly = "reflected_only"
+	MarkerNoOutput      = "no_output"
+	MarkerInconclusive  = "inconclusive"
+	MarkerNotSent       = "not_sent"
+
 	markerRoundsRequired = 2
 )
 
@@ -155,6 +238,9 @@ type markerVerdict struct {
 	Rounds      int          `json:"rounds"`
 	Steps       []markerStep `json:"steps"`
 	ExchangeIDs []string     `json:"exchange_ids"`
+	// OutNonces are the nonces the target actually computed over. They bind the
+	// session's marker_hash to this verification instead of a constant.
+	OutNonces []string `json:"-"`
 }
 
 // markerSendFn sends the value rendered for one round and returns the answer,
@@ -166,7 +252,7 @@ type markerSendFn func(round int, rendered string) (traffic.AccessAnswer, string
 // that only repeats an input nonce is reported as reflected_only, never as
 // execution.
 func runCommandMarker(render func(outNonce, inNonce string) (value string, err error), send markerSendFn) markerVerdict {
-	out := markerVerdict{Verdict: MarkerInconclusive, Steps: []markerStep{}, ExchangeIDs: []string{}}
+	out := markerVerdict{Verdict: MarkerInconclusive, Steps: []markerStep{}, ExchangeIDs: []string{}, OutNonces: []string{}}
 	matched := 0
 	reflected := 0
 	for round := 1; round <= markerRoundsRequired; round++ {
@@ -183,10 +269,11 @@ func runCommandMarker(render func(outNonce, inNonce string) (value string, err e
 		value, err := render(outNonce, inNonce)
 		if err != nil {
 			out.Reason = "the marker value could not be rendered: " + err.Error()
+			out.Verdict = MarkerNotSent
 			return out
 		}
-		answer, exchangeID := traffic.AccessAnswer{}, ""
-		answer, exchangeID, err = send(round, value)
+		out.OutNonces = append(out.OutNonces, outNonce)
+		answer, exchangeID, err := send(round, value)
 		step := markerStep{Round: round, Status: answer.Status, ExchangeID: exchangeID}
 		out.Rounds = round
 		if exchangeID != "" {
@@ -231,6 +318,14 @@ func runCommandMarker(render func(outNonce, inNonce string) (value string, err e
 	return out
 }
 
+// markerHash binds a session to the nonces the target actually computed over, so
+// the stored value is unique to this verification.
+func markerHash(kind, url string, nonces []string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s", kind, url, strings.Join(nonces, "|"))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // redteamHashHex is used for the command/output digests stored in the audit
 // table; it never stores the text itself.
 func redteamHashHex(data []byte) string {
@@ -245,4 +340,11 @@ func parseRedteamSessionID(raw string) (int64, error) {
 		return 0, errors.New("session_id has to be a positive integer returned by getshell_open or getshell_list")
 	}
 	return id, nil
+}
+
+// redteamSameOrigin reports whether two URLs share scheme, host and port. A
+// request may reuse a session's credentials only on its own origin.
+func redteamSameOrigin(a, b string) bool {
+	oa, ob := traffic.AccessOrigin(a), traffic.AccessOrigin(b)
+	return oa != "" && oa == ob
 }

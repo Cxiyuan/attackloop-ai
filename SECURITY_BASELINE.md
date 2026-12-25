@@ -49,7 +49,14 @@
   拒绝写入；开关开启时 getshell/RCE 类目标的 `prove_goal` 要求存在 active、
   verified、未过期、scope 内的会话与对应 `execute_command` capability。
 - **命令策略**：破坏性、持久化、提权、批量收集与外联命令在发送前拒绝，不提供
-  绕过参数；需要时走 `ask_operator` 人工审批。
+  绕过参数；需要时走 `ask_operator` 人工审批。注入 template 的固定部分与每次
+  渲染出的完整命令都过同一策略，空 template 不能夹带命令。
+- **凭据不出源**：会话凭据只发往 seed 交换的 scheme+host+port；webshell 的
+  `upload.url` / `shell_url` 跨源即拒绝，0 请求。
+- **请求预算硬上限**：预算在发送器内、每个请求发出前检查，任何 oracle 无法超发。
+- **清理不留白**：任务 pause/stop/delete 与关闭开关都会结算 active 会话，能删的
+  真删，删不掉的记 `cleanup_failed` 并写操作员可见残留提示；不允许 `cleanup=false`
+  把上传的 shell 留在目标上。
 - **不新增网络面**：不新增面板 HTTP 路由、不监听新端口、不引入外部指纹或回调服务。
 - **不做**：reverse/bind shell、隧道与代理、横向移动、持久化、凭据导出、
   JSP/ASPX webshell、HTTP/2-3 绕过。详见 [docs/redteam-exploitation.md](docs/redteam-exploitation.md)。
