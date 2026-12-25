@@ -215,6 +215,8 @@ type wafLabServer struct {
 	mu       sync.Mutex
 	requests int
 	keyword  string
+	// delay makes every answer slow, so a test can prove the wall-clock budget.
+	delay time.Duration
 }
 
 func newWAFLabServer(t *testing.T, keyword string) *wafLabServer {
@@ -223,7 +225,11 @@ func newWAFLabServer(t *testing.T, keyword string) *wafLabServer {
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.requests++
+		delay := s.delay
 		s.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		q := r.URL.Query().Get("q")
 		if s.keyword != "" && strings.Contains(q, s.keyword) {
 			w.WriteHeader(403)
@@ -634,5 +640,99 @@ func TestWAFBypassReusesTheConfirmedTransform(t *testing.T) {
 	}
 	if second.RequestsSent >= first.RequestsSent {
 		t.Fatalf("reuse did not save requests: first %d, second %d", first.RequestsSent, second.RequestsSent)
+	}
+}
+
+// R4-M1: a call is bounded in wall-clock time, not only in request count. Every
+// per-request timeout is 15s, so 24 variants alone would allow six minutes.
+func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
+	srv := newWAFLabServer(t, "UNION SELECT")
+	srv.delay = 120 * time.Millisecond
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("benign", "GET", srv.URL+"/search?q=hello", nil, nil, 200, nil, "ok")
+	rec.seed("blocked", "GET", srv.URL+"/search?q=1%20UNION%20SELECT", nil, nil, 403, nil,
+		"Request blocked by the web application firewall")
+
+	before := wafBypassTimeout
+	wafBypassTimeout = 250 * time.Millisecond
+	t.Cleanup(func() { wafBypassTimeout = before })
+
+	start := time.Now()
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
+		"blocked_exchange_id": "blocked",
+		"benign_exchange_id":  "benign",
+		"mode":                "payload",
+		"tampers":             []string{"sqli_comment_split"},
+		"verify":              map[string]any{"type": "sqli_boolean", "param": "q", "in": "query"},
+	})
+	elapsed := time.Since(start)
+	if res.IsError {
+		t.Fatalf("waf_bypass: %s", res.Flatten())
+	}
+	var out struct {
+		Stopped          string `json:"stopped"`
+		RequestsSent     int    `json:"requests_sent"`
+		SemanticVerified bool   `json:"semantic_verified"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("output: %v %q", err, res.Flatten())
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("the call took %v, the budget was %v", elapsed, wafBypassTimeout)
+	}
+	if out.SemanticVerified {
+		t.Fatalf("a budget-cut run claimed a verdict: %+v", out)
+	}
+	if out.Stopped != "timeout" && out.Stopped != "budget" {
+		t.Fatalf("stopped = %q, want timeout or budget", out.Stopped)
+	}
+	if out.RequestsSent >= wafBypassMaxRequests {
+		t.Fatalf("requests_sent = %d: the deadline did not cut the run", out.RequestsSent)
+	}
+}
+
+// N5: a transform that crosses the WAF but proves nothing is counted as an
+// unverified candidate, never as a verdict.
+func TestWAFBypassCountsUnverifiedCandidates(t *testing.T) {
+	srv := newWAFLabServer(t, "UNION SELECT")
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("benign", "GET", srv.URL+"/search?q=hello", nil, nil, 200, nil, "ok")
+	rec.seed("blocked", "GET", srv.URL+"/search?q=1%20UNION%20SELECT", nil, nil, 403, nil,
+		"Request blocked by the web application firewall")
+
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
+		"blocked_exchange_id": "blocked",
+		"benign_exchange_id":  "benign",
+		"mode":                "payload",
+		"tampers":             []string{"sqli_comment_split"},
+		// The marker cannot run on this endpoint, so the transform is only a candidate.
+		"verify": map[string]any{
+			"type": "cmd_marker", "param": "q", "in": "query", "template": "127.0.0.1; {{CMD}}",
+		},
+	})
+	if res.IsError {
+		t.Fatalf("waf_bypass: %s", res.Flatten())
+	}
+	var out struct {
+		SemanticVerified     bool `json:"semantic_verified"`
+		UnverifiedCandidates int  `json:"unverified_candidates"`
+		Candidates           []struct {
+			MatchesBlocked bool   `json:"matches_blocked"`
+			Error          string `json:"error"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("output: %v %q", err, res.Flatten())
+	}
+	if out.SemanticVerified {
+		t.Fatalf("a non-executing marker must not confirm: %s", res.Flatten())
+	}
+	if out.UnverifiedCandidates == 0 {
+		t.Fatalf("the crossing transform was not counted as an unverified candidate: %s", res.Flatten())
+	}
+	if facts, _ := store.FactsBySubtype("waf_profile"); len(facts) != 0 {
+		t.Fatalf("an unverified run wrote %d profile facts", len(facts))
 	}
 }

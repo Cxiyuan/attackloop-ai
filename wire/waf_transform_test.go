@@ -115,8 +115,10 @@ func TestApplyWAFPayloadTamper(t *testing.T) {
 		{"sqli_keyword_case", "union select 1", "UNION SELECT 1", false},
 		{"sqli_space_tab", "1 UNION", "1\tUNION", false},
 		{"sqli_space_newline", "1 UNION", "1\nUNION", false},
-		{"cmd_sep_newline", "127.0.0.1; id", "127.0.0.1%0aid", false},
-		{"cmd_sep_crlf", "127.0.0.1; id", "127.0.0.1%0d%0aid", false},
+		// Real control characters: the parameter encoder is what turns them into
+		// %0A / %0D%0A, exactly once.
+		{"cmd_sep_newline", "127.0.0.1; id", "127.0.0.1\nid", false},
+		{"cmd_sep_crlf", "127.0.0.1; id", "127.0.0.1\r\nid", false},
 		{"cmd_sep_pipe", "127.0.0.1; id", "127.0.0.1|id", false},
 		{"cmd_sep_or", "127.0.0.1; id", "127.0.0.1||id", false},
 		{"cmd_sep_and", "127.0.0.1; id", "127.0.0.1&&id", false},
@@ -158,16 +160,51 @@ func TestApplyWAFPayloadTamperBase64(t *testing.T) {
 	}
 }
 
-// A single URL encoding is applied once, not twice.
-func TestApplyWAFPayloadTamperURLEncodeOnce(t *testing.T) {
-	got, err := ApplyWAFPayloadTamper("sqli_urlencode_once", "1' OR 1=1")
-	if err != nil {
-		t.Fatal(err)
+// The wrapper must keep a variant's rewritten query: the HPP variants duplicate a
+// parameter, and overwriting the URL with the caller's would silently drop it.
+func TestApplyWAFProtocolVariantKeepsQueryRewrite(t *testing.T) {
+	blocked := formRequest("q=1")
+	blocked.Method, blocked.Body = "GET", nil
+	blocked.URL = "http://shop.example.com/search?q=UNION%20SELECT&x=1"
+	benign := blocked
+	benign.URL = "http://shop.example.com/search?q=hello&x=1"
+
+	for _, tc := range []struct {
+		variant string
+		first   string // the value that has to come first in the duplicated pair
+	}{
+		{WAFHPPQueryBenignFirst, "hello"},
+		{WAFHPPQueryBlockedFirst, "UNION%20SELECT"},
+	} {
+		out, err := ApplyWAFProtocolVariantWithBaseline(tc.variant, blocked, benign)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.variant, err)
+		}
+		if out.URL == blocked.URL {
+			t.Fatalf("%s: the rewritten query was dropped (%q)", tc.variant, out.URL)
+		}
+		if got := strings.Count(out.URL, "q="); got != 2 {
+			t.Fatalf("%s: query = %q, want the parameter duplicated", tc.variant, out.URL)
+		}
+		if !strings.Contains(out.URL, "x=1") {
+			t.Fatalf("%s: the other parameters were dropped: %q", tc.variant, out.URL)
+		}
+		first := strings.Index(out.URL, "q=")
+		order := out.URL[first:]
+		if !strings.HasPrefix(order, "q="+tc.first) {
+			t.Fatalf("%s: %q does not start with %q", tc.variant, order, "q="+tc.first)
+		}
 	}
-	if got != "1%27%20OR%201%3D1" && got != "1%27%20OR%201=1" {
-		t.Fatalf("urlencode tampers = %q", got)
-	}
-	if strings.Contains(got, "%2527") {
-		t.Fatalf("double encoding: %q", got)
+}
+
+// A variant that moved the authority or the path is refused rather than sent.
+func TestApplyWAFProtocolVariantRefusesAuthorityChange(t *testing.T) {
+	req := formRequest("q=1")
+	// ApplyWAFProtocolVariantWithBaseline pins the compiled request to the caller's
+	// authority, so a mismatch can only come from a malformed baseline.
+	other := formRequest("q=2")
+	other.URL = "http://other.example.com/search?q=2"
+	if _, err := ApplyWAFProtocolVariantWithBaseline(WAFCharsetIBM037, req, other); err == nil {
+		t.Fatal("a baseline on another authority must be refused")
 	}
 }

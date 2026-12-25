@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -76,8 +77,9 @@ func TestRedteamChainProfileBypassOpenExecClose(t *testing.T) {
 		t.Fatalf("getshell_open: %s", opened.Flatten())
 	}
 	var foothold struct {
-		SessionID int64 `json:"session_id"`
-		Verified  bool  `json:"verified"`
+		SessionID  int64 `json:"session_id"`
+		Verified   bool  `json:"verified"`
+		FootholdID int64 `json:"foothold_fact_id"`
 	}
 	if err := json.Unmarshal([]byte(opened.Flatten()), &foothold); err != nil {
 		t.Fatalf("open output: %v", err)
@@ -86,10 +88,30 @@ func TestRedteamChainProfileBypassOpenExecClose(t *testing.T) {
 		t.Fatalf("open = %+v", foothold)
 	}
 
-	// 4. A live foothold proves the goal.
+	// 4. A live foothold proves the goal through the real prove_goal tool, and the
+	// foothold fact is validated against the session store rather than its own
+	// provenance.
 	goal := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "Get a shell on the target host"}, "open")
 	if reason := tsx.footholdGoalRefusal(ctx, mustNode(t, store, goal)); reason != "" {
 		t.Fatalf("a live foothold must prove the goal: %s", reason)
+	}
+	prove := func(goalID, evidence int64) actoolResult {
+		in, _ := json.Marshal(map[string]any{
+			"goal_id": strconv.FormatInt(goalID, 10), "evidence_id": strconv.FormatInt(evidence, 10),
+			"reason": "marker-verified foothold with a live execute_command capability",
+		})
+		res, err := tsx.proveGoal().Call(ctx, in, nil)
+		if err != nil {
+			t.Fatalf("prove_goal: %v", err)
+		}
+		return actoolResult{IsError: res.IsError, Text: res.Flatten()}
+	}
+	first := prove(goal, foothold.FootholdID)
+	if first.IsError {
+		t.Fatalf("prove_goal refused a live foothold: %s", first.Text)
+	}
+	if !tsx.GoalMet {
+		t.Fatal("prove_goal did not mark the goal met")
 	}
 
 	// 5. A command really runs and its output comes back.
@@ -100,14 +122,28 @@ func TestRedteamChainProfileBypassOpenExecClose(t *testing.T) {
 		t.Fatalf("getshell_exec: %v %q", exec.IsError, exec.Flatten())
 	}
 
-	// 6. Closing removes the foothold and the goal is no longer provable.
+	// 6. Closing removes the foothold; the same fact can no longer prove a goal.
 	closed := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": foothold.SessionID})
 	if closed.IsError {
 		t.Fatalf("getshell_close: %s", closed.Flatten())
 	}
-	if reason := tsx.footholdGoalRefusal(ctx, mustNode(t, store, goal)); reason == "" {
+	secondGoal := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "Get a shell on the target host"}, "open")
+	if reason := tsx.footholdGoalRefusal(ctx, mustNode(t, store, secondGoal)); reason == "" {
 		t.Fatal("a closed session must not prove a command-execution goal")
 	}
+	after := prove(secondGoal, foothold.FootholdID)
+	if !after.IsError || !strings.Contains(after.Text, "cannot prove goal") {
+		t.Fatalf("prove_goal accepted a closed foothold: %v %s", after.IsError, after.Text)
+	}
+	if nodeState(t, store, secondGoal) != "open" {
+		t.Fatal("a refused proof changed the goal state")
+	}
+}
+
+// actoolResult is the part of a tool result the chain test inspects.
+type actoolResult struct {
+	IsError bool
+	Text    string
 }
 
 // B8: the strict check is keyed on the switch, so a switch that is on while the

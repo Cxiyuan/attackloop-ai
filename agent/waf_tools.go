@@ -213,6 +213,10 @@ func runWAFProfile(ctx context.Context, t *ToolSet, in wafProfileInput) (*wafPro
 		"expires_at":         redteamNowRFC3339(profile.ExpiresAt),
 		"evidence_ids":       profile.EvidenceIDs,
 		"seed_exchange_id":   blocked.ID,
+		// The fragment and the vendor hints are the target's own words. The source
+		// marks the fact as untrusted content for every reader, so a hostile block
+		// page can never look like a platform instruction.
+		"source": factSourceTargetResponse,
 	}
 	if benign.ID != "" && benign.ID != blocked.ID {
 		payload["benign_exchange_id"] = benign.ID

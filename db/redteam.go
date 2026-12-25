@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,6 +173,61 @@ func (d *DB) CreateRedteamSession(ctx context.Context, s RedteamSession) (int64,
 	if d == nil {
 		return 0, errors.New("database unavailable")
 	}
+	return insertRedteamSession(ctx, d, s)
+}
+
+// Redteam session/execution limit errors. They are returned by the atomic
+// reserve helpers, so a caller can tell "the cap is reached" from a database
+// failure.
+var (
+	ErrRedteamSessionLimit = errors.New("active session limit reached")
+	ErrRedteamExecLimit    = errors.New("execution limit reached")
+)
+
+// CreateRedteamSessionCapped inserts one session only if the task is still below
+// its active-session cap. The count and the insert share one transaction and a
+// per-task advisory lock, so two concurrent workers cannot both pass the check.
+func (d *DB) CreateRedteamSessionCapped(ctx context.Context, s RedteamSession, maxActive int) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	if maxActive <= 0 {
+		maxActive = MaxActiveRedteamSessions
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`,
+		"redteam-sessions:"+strings.TrimSpace(s.TaskID)); err != nil {
+		return 0, err
+	}
+	var active int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT count(*) FROM redteam_sessions WHERE task_id=$1 AND state='active'`,
+		strings.TrimSpace(s.TaskID)).Scan(&active); err != nil {
+		return 0, err
+	}
+	if active >= maxActive {
+		return 0, ErrRedteamSessionLimit
+	}
+	id, err := insertRedteamSession(ctx, tx, s)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// redteamQueryer is the shared surface of *sql.DB and *sql.Tx.
+type redteamQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func insertRedteamSession(ctx context.Context, q redteamQueryer, s RedteamSession) (int64, error) {
 	cleanup := s.Cleanup
 	if len(cleanup) == 0 {
 		cleanup = json.RawMessage(`{}`)
@@ -191,7 +248,7 @@ func (d *DB) CreateRedteamSession(ctx context.Context, s RedteamSession) (int64,
 		capability = s.CapabilityNodeID
 	}
 	var id int64
-	err := d.QueryRowContext(ctx, `INSERT INTO redteam_sessions
+	err := q.QueryRowContext(ctx, `INSERT INTO redteam_sessions
 (task_id, exploration_id, intent_id, kind, state, host, url, method, param, location, render_template,
  seed_exchange_id, auth_exchange_id, marker_hash, verified_at, last_used_at, expires_at,
  cleanup, evidence_ids, capability_node_id)
@@ -481,4 +538,107 @@ func (d *DB) DeleteRedteamSessionsForTask(ctx context.Context, taskID string) (i
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// RedteamStaleAllActiveSessions marks every active session stale. Called once at
+// startup: a process restart never resumes a foothold, because the shell may be
+// gone and the run that opened it no longer exists. A stale session can still be
+// closed and cleaned.
+func (d *DB) RedteamStaleAllActiveSessions(ctx context.Context) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	res, err := d.ExecContext(ctx, `UPDATE redteam_sessions
+SET state='stale', updated_at=now() WHERE state='active'`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RedteamStaleTaskSessions marks one task's active sessions stale. A resumed task
+// must open a new foothold instead of reusing the state of the previous run.
+func (d *DB) RedteamStaleTaskSessions(ctx context.Context, taskID string) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return 0, errors.New("task id is required")
+	}
+	res, err := d.ExecContext(ctx, `UPDATE redteam_sessions
+SET state='stale', updated_at=now() WHERE task_id=$1 AND state='active'`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ReserveRedteamExec reserves one execution slot atomically and writes the audit
+// row that will describe it. The count and the insert share a transaction and a
+// per-session advisory lock, so concurrent callers cannot both pass the cap; the
+// row starts as "pending" and is completed once the outcome is known. Every
+// attempt — including a refused one that got this far — is therefore audited.
+func (d *DB) ReserveRedteamExec(ctx context.Context, sessionID int64, taskID string, intentID int64,
+	command string, maxExec int) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	if maxExec <= 0 {
+		maxExec = MaxRedteamExecPerSession
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`,
+		fmt.Sprintf("redteam-exec:%d", sessionID)); err != nil {
+		return 0, err
+	}
+	var used int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT count(*) FROM redteam_session_actions WHERE session_id=$1 AND action='exec'`,
+		sessionID).Scan(&used); err != nil {
+		return 0, err
+	}
+	if used >= maxExec {
+		return 0, ErrRedteamExecLimit
+	}
+	var intent any
+	if intentID > 0 {
+		intent = intentID
+	}
+	var id int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO redteam_session_actions
+(session_id, task_id, intent_id, action, command_sha256, command_len, status, exchange_ids)
+VALUES($1,$2,$3,'exec',$4,$5,'pending',
+       CASE WHEN $6 = '' THEN '{}'::text[] ELSE string_to_array($6, ',') END) RETURNING id`,
+		sessionID, taskID, intent, redteamDigest(command), len(command), "").Scan(&id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// CompleteRedteamSessionAction records the outcome of a reserved execution.
+func (d *DB) CompleteRedteamSessionAction(ctx context.Context, actionID int64, status string,
+	exchangeIDs []string, outputHash string, outputLen int) error {
+	if d == nil {
+		return errors.New("database unavailable")
+	}
+	_, err := d.ExecContext(ctx, `UPDATE redteam_session_actions
+SET status=$2, output_sha256=$3, output_len=$4,
+    exchange_ids = CASE WHEN $5 = '' THEN '{}'::text[] ELSE string_to_array($5, ',') END
+WHERE id=$1`, actionID, status, outputHash, outputLen, joinRedteamEvidence(exchangeIDs))
+	return err
+}
+
+// redteamDigest is the SHA-256 of a command, for the audit row. The command text
+// itself is never stored here.
+func redteamDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }

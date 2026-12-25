@@ -9,13 +9,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// redteamPromptContext is what the prompt blocks need to decide whether to
-// appear. It reads the same live runtime the tools read, so the text and the
-// tools can never disagree.
-type redteamPromptContext struct {
-	enabled bool
-}
-
 // workerRedteamPrompt / plannerRedteamPrompt return the code-owned block for
 // each role, or "" when red-team exploitation is not enabled for this run.
 func workerRedteamPrompt(ctx context.Context) string {
@@ -167,24 +160,6 @@ func redteamSituationalBlock(ctx context.Context, tsx *ToolSet) string {
 		return ""
 	}
 	return "\n\n[Red-team state (code-owned; facts written by the red-team tools; no tokens, command text or response bodies)]: " + string(b)
-}
-
-// redteamFootholdFactPayload is the payload written for a foothold fact. It never
-// carries a token, a command or a response body.
-type redteamFootholdFactPayload struct {
-	Subtype    string   `json:"subtype"`
-	SessionID  int64    `json:"session_id"`
-	Kind       string   `json:"kind"`
-	State      string   `json:"state"`
-	Host       string   `json:"host"`
-	URL        string   `json:"url"`
-	Verified   bool     `json:"verified"`
-	VerifiedAt string   `json:"verified_at,omitempty"`
-	ExpiresAt  string   `json:"expires_at,omitempty"`
-	LastUsedAt string   `json:"last_used_at,omitempty"`
-	MarkerHash string   `json:"marker_hash"`
-	EvidenceID []string `json:"evidence_ids"`
-	Cleanup    string   `json:"cleanup_status,omitempty"`
 }
 
 // redteamNowRFC3339 formats a timestamp for a fact payload.

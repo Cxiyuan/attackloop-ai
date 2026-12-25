@@ -3,6 +3,7 @@ package wire
 import (
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -121,7 +122,19 @@ func ApplyWAFProtocolVariantWithBaseline(variant string, req, benign RawHTTPRequ
 		return RawHTTPRequest{}, fmt.Errorf("variant %q compiled to %d requests, expected 1", variant, len(compiled))
 	}
 	out := compiled[0].Request
-	out.URL = req.URL
+	// The variant may legitimately rewrite the query (the HPP variants duplicate a
+	// parameter) while the authority and the path stay pinned to the caller's
+	// request. Overwriting the URL unconditionally silently dropped that rewrite.
+	got, gerr := url.Parse(out.URL)
+	want, werr := url.Parse(req.URL)
+	if gerr != nil || werr != nil {
+		out.URL = req.URL
+		return out, nil
+	}
+	if !strings.EqualFold(got.Scheme, want.Scheme) || !strings.EqualFold(got.Host, want.Host) ||
+		got.Path != want.Path {
+		return RawHTTPRequest{}, fmt.Errorf("variant %q changed the request authority or path; refusing it", variant)
+	}
 	return out, nil
 }
 
@@ -139,7 +152,6 @@ type WAFTamperMeta struct {
 var WAFTamperRegistry = []WAFTamperMeta{
 	{"sqli_comment_split", "sqli", true, "replace whitespace between SQL tokens with /**/"},
 	{"sqli_keyword_case", "sqli", true, "change the case of SQL keywords"},
-	{"sqli_urlencode_once", "sqli", true, "percent-encode quotes and spaces once"},
 	{"sqli_space_tab", "sqli", true, "replace spaces with %09"},
 	{"sqli_space_newline", "sqli", true, "replace spaces with %0a"},
 	{"cmd_sep_newline", "cmd", true, "replace the ';' separator with %0a"},
@@ -212,8 +224,6 @@ func ApplyWAFPayloadTamper(name, value string) (string, error) {
 			}
 			return word
 		}), nil
-	case "sqli_urlencode_once":
-		return wafPercentEncodeOnce(value), nil
 	case "sqli_space_tab":
 		// A literal tab: the parameter encoder turns it into %09 exactly once.
 		// Writing "%09" here would be encoded again to %2509.
@@ -226,8 +236,10 @@ func ApplyWAFPayloadTamper(name, value string) (string, error) {
 			return "", fmt.Errorf("tamper %q: %w", name, err)
 		}
 		sep := map[string]string{
-			"cmd_sep_newline": "%0a",
-			"cmd_sep_crlf":    "%0d%0a",
+			// Real control characters: the parameter encoder turns them into %0A and
+			// %0D%0A exactly once. Writing "%0a" here would be encoded to %250a.
+			"cmd_sep_newline": "\n",
+			"cmd_sep_crlf":    "\r\n",
 			"cmd_sep_pipe":    "|",
 			"cmd_sep_or":      "||",
 			"cmd_sep_and":     "&&",
@@ -251,17 +263,6 @@ func ApplyWAFPayloadTamper(name, value string) (string, error) {
 
 func wafIsSQLKeyword(word string) bool {
 	return wafSQLKeywords[strings.ToLower(word)]
-}
-
-func wafPercentEncodeOnce(value string) string {
-	return strings.NewReplacer(
-		"'", "%27",
-		`"`, "%22",
-		" ", "%20",
-		"<", "%3C",
-		">", "%3E",
-		";", "%3B",
-	).Replace(value)
 }
 
 // wafSplitCommandValue splits an injected value at its first ';' into the

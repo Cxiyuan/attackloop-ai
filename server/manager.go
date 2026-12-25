@@ -741,12 +741,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = boolSettingOrFailClosed(pg, settingTrafficCapture, defaultTrafficCapture)
 	m.redteamOn = boolSettingOrFailClosed(pg, settingRedteamExploitation, defaultRedteamExploitation)
-	// A restart never resumes a foothold: every GetShell session past its expiry
-	// is marked stale so no tool can reuse it.
-	if n, err := agent.RedteamExpireStaleSessions(context.Background(), pg); err != nil {
-		log.Printf("[redteam] expired-session scan failed: %v", err)
+	// A restart never resumes a foothold: every active GetShell session is marked
+	// stale, not only the expired ones. The shell may be gone and the run that
+	// opened it no longer exists; a stale session can still be closed and cleaned.
+	if n, err := agent.RedteamStaleSessionsOnStartup(context.Background(), pg); err != nil {
+		log.Printf("[redteam] startup session scan failed: %v", err)
 	} else if n > 0 {
-		log.Printf("[redteam] %d expired GetShell session(s) marked stale", n)
+		log.Printf("[redteam] %d active GetShell session(s) marked stale at startup", n)
 	}
 	if m.traffic != nil {
 		m.traffic.BashLoopGuard().SetCaptureEnabled(m.trafficOn)
@@ -809,14 +810,6 @@ func (m *Manager) RedteamExploitationEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.redteamOn
-}
-
-// SetRedteamExploitation persists and applies the red-team switch. Callers must
-// rebuild the agents (applyLLM) afterwards so the tool list and the prompt
-// change take hold.
-func (m *Manager) SetRedteamExploitation(on bool) error {
-	_, err := m.saveSettings(context.Background(), settingsUpdate{redteamExploitation: &on})
-	return err
 }
 
 // SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must

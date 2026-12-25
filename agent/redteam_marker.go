@@ -102,9 +102,6 @@ func (s *redteamSender) exhausted() bool {
 	return s.budget > 0 && s.sender.sent >= s.budget
 }
 
-// origin is the scheme://host:port the seed exchange belongs to.
-func (s *redteamSender) origin() string { return traffic.AccessOrigin(s.base.URL) }
-
 // withValue rewrites the seed request so one parameter carries value.
 func (s *redteamSender) withValue(in, param, value string) (wire.RawHTTPRequest, error) {
 	x, err := traffic.WithProbeValue(s.base, in, param, value)

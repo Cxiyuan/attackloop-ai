@@ -126,9 +126,20 @@ func TestSwitchOffSettlesEveryActiveSession(t *testing.T) {
 		redteamLifecycleSession(task.ID, task.ExpID, db.RedteamKindWebshellHTTP)); err != nil {
 		t.Fatalf("create webshell session: %v", err)
 	}
-	s.redteamSettleAllTasks()
+	s.redteamShutdownSettlement()
 	if !redteamResidueLogged(t, s, task.ID) {
 		t.Fatal("switch-off did not record the webshell residue")
+	}
+	// The background settlement announces itself and its result in the operator log.
+	for _, want := range []string{"switch off: settling every active GetShell session", "settled "} {
+		var n int
+		if err := s.m.pg.QueryRow(
+			`SELECT count(*) FROM server_logs WHERE tag='redteam' AND text LIKE '%'||$1||'%'`, want).Scan(&n); err != nil {
+			t.Fatalf("count log lines: %v", err)
+		}
+		if n == 0 {
+			t.Fatalf("no operator log line matching %q", want)
+		}
 	}
 	// The rows stay (the task still exists) but no session is active any more.
 	sessions, err := s.m.pg.RedteamSessionsByTask(context.Background(), task.ID, []string{db.RedteamStateActive}, 10)

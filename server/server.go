@@ -5179,8 +5179,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// no longer close a session through them: settle every active session here
 		// and record what could not be cleaned. Runs off the request path so a slow
 		// target cannot hold the settings response.
-		log.Printf("[redteam] switch off: settling every active GetShell session")
-		go s.redteamSettleAllTasks()
+		go s.redteamShutdownSettlement()
 	}
 	if req.TriageMinConfidence != nil {
 		s.applyTriageThreshold()

@@ -420,6 +420,9 @@ export default function SystemSettingsPage() {
     pythonDetect.isPending ||
     trafficSave.isPending ||
     bindingSave.isPending ||
+    // The red-team switch rebuilds every agent, so it must not be flipped again
+    // while its own save is still in flight.
+    redteamSave.isPending ||
     webSearchSave.isPending;
   const savingKey = braveKeySave.isPending;
   const savingTavilyKey = tavilyKeySave.isPending;

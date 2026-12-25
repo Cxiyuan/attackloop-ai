@@ -16,6 +16,11 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// wafBypassTimeout bounds one waf_bypass call end to end. The per-request timeout
+// alone would allow 24 x 15s, so the tool needs its own wall-clock budget. It is a
+// variable so a test can lower it instead of waiting a minute.
+var wafBypassTimeout = 60 * time.Second
+
 const (
 	// wafBypassMaxRequests is the hard request budget of one waf_bypass call.
 	wafBypassMaxRequests = wire.MaxWAFVariants
@@ -152,6 +157,10 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	if err != nil {
 		return nil, err
 	}
+	// The wall clock, not only the request count: every request below inherits this
+	// deadline, so a slow target cannot stretch one call past the budget.
+	ctx, cancel := context.WithTimeout(ctx, wafBypassTimeout)
+	defer cancel()
 	blocked, benign, err := wafResolveRun(ctx, t, reader, taskID, in)
 	if err != nil {
 		return nil, err
@@ -248,7 +257,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 		}
 		failures := 0
 		for _, name := range variants {
-			if sender.sent() >= budget || sender.stopped() != "" {
+			if sender.sent() >= budget || sender.stopped() != "" || ctx.Err() != nil {
 				break
 			}
 			applied, aerr := wire.ApplyWAFProtocolVariantWithBaseline(name, calReq, benignReq)
@@ -290,7 +299,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 			tampers = wafPreferredTampers(t, in.ProfileID, in.Verify.Type)
 		}
 		for _, tamper := range tampers {
-			if sender.sent() >= budget || sender.stopped() != "" {
+			if sender.sent() >= budget || sender.stopped() != "" || ctx.Err() != nil {
 				break
 			}
 			vres := runWAFOracle(sender, blocked, benign, *in.Verify, "", tamper)
@@ -323,7 +332,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 			if c.Error != "" || c.MatchesBlocked || c.Variant == "" {
 				continue
 			}
-			if verified >= wafBypassConfirmDepth || sender.sent() >= budget {
+			if verified >= wafBypassConfirmDepth || sender.sent() >= budget || ctx.Err() != nil {
 				break
 			}
 			vres := runWAFOracle(sender, blocked, benign, *in.Verify, c.Variant, "")
@@ -346,12 +355,17 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 		}
 	}
 	out.RequestsSent = sender.sent()
+	if out.Stopped == "" && ctx.Err() != nil {
+		out.Stopped = "timeout"
+	}
 	if out.Stopped == "" {
 		out.Stopped = wafBypassStopReason(sender, budget)
 	}
 	switch {
 	case out.SemanticVerified:
 		out.Note = "semantic_verified=true: a semantic oracle confirmed the payload reached the application under the recorded transform"
+	case out.Stopped == "timeout":
+		out.Note = "the time budget ran out: nothing more was sent. Narrow the variant set or retry later"
 	case out.Stopped == "rate_limited":
 		out.Note = "rate limited: back off instead of retrying"
 	case out.UnverifiedCandidates > 0:
@@ -389,6 +403,7 @@ func wafRecordBypassFact(t *ToolSet, in wafBypassInput, profile wire.WAFProfile,
 		"seed_exchange_id":  blocked.ID,
 		"semantic_verified": true,
 		"bypass_requests":   out.RequestsSent,
+		"source":            factSourceTargetResponse,
 	}
 	if len(profile.VendorHints) > 0 {
 		payload["vendor_hints"] = profile.VendorHints

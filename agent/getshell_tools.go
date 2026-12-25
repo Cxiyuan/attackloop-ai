@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -30,54 +31,6 @@ const redteamTemplateMaxBytes = 2048
 const redteamCleanupValue = "__artex_cleanup__"
 
 // --- command policy ---
-
-// redteamCommandCategories are the closed lists of refused commands. Every
-// entry is matched case-insensitively after whitespace normalisation, before
-// anything is sent. There is deliberately no allow_dangerous parameter.
-var redteamCommandCategories = []struct {
-	category string
-	patterns []string
-}{
-	{"destructive", []string{
-		"rm -rf /", "rm -rf /*", "rm -fr /", "mkfs", "dd if=", "dd of=/dev/",
-		":(){:|:&};:", "shutdown", "reboot", "halt", "poweroff",
-		"chmod -r 000 /", "chmod 000 /", "> /dev/sd", "truncate -s 0 /",
-	}},
-	{"persistence", []string{
-		"crontab", "systemctl enable", "service ", "/etc/systemd",
-		".ssh/authorized_keys", "useradd", "usermod", "passwd", "chpasswd",
-		"schtasks", "reg add", "startup folder", "/etc/rc.local",
-	}},
-	{"outbound", []string{
-		"curl", "wget", "nc ", "ncat", "netcat", "scp ", "ssh ", "socat",
-		"bash -i", "/dev/tcp/", "nc -e", "telnet ", "rsync ", "dig @", "nslookup",
-		"python -m http.server", "openssl s_client",
-	}},
-	{"mass_collection", []string{
-		"find /", "tar -czf", "tar -cf", "/etc/shadow", "mysqldump", "pg_dump",
-		"sqlite3 ", "zip -r /", "base64 /etc",
-	}},
-}
-
-// redteamCommandRefusal reports the policy category a command hits, and a
-// human-readable reason. An empty category means the command is allowed.
-func redteamCommandRefusal(command string) (category, reason string) {
-	norm := strings.ToLower(strings.Join(strings.Fields(command), " "))
-	if norm == "" {
-		return "empty", "the command is empty"
-	}
-	if len(command) > db.MaxRedteamCommandBytes {
-		return "too_long", fmt.Sprintf("the command is longer than %d bytes", db.MaxRedteamCommandBytes)
-	}
-	for _, c := range redteamCommandCategories {
-		for _, pattern := range c.patterns {
-			if strings.Contains(norm, pattern) {
-				return c.category, "the command matches the " + c.category + " policy (" + strings.TrimSpace(pattern) + ")"
-			}
-		}
-	}
-	return "", ""
-}
 
 // redteamTemplateRefusal checks an injection template before it is stored: the
 // shape must carry exactly one {{CMD}}, it must be bounded, and the fixed part
@@ -154,10 +107,14 @@ func redteamSessionURLWithQuery(rawURL string) (*url.URL, error) {
 
 // redteamSettlement is the outcome of closing one session.
 type redteamSettlement struct {
-	State       string
-	Cleaned     bool
-	Reason      string
-	Note        string
+	State   string
+	Cleaned bool
+	Reason  string
+	Note    string
+	// Warning lists closing facts, audit rows or links that could not be written.
+	// A settlement that cannot record itself is reported to the operator, never
+	// dropped on the floor.
+	Warning     string
 	ExchangeIDs []string
 }
 
@@ -220,14 +177,28 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		"previous": json.RawMessage(defaultJSONObject(sess.Cleanup)),
 	})
 	if err := st.handle.SetRedteamSessionState(ctx, sess.ID, state, payload); err != nil {
+		// The state write failed, so nothing below can describe a settled session.
+		// Still leave an audit row and an operator-visible line behind.
 		out.State = db.RedteamStateCleanupFailed
 		out.Reason = "the session state could not be updated: " + err.Error()
 		out.Note = "the session state could not be updated"
+		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
+			Action: db.RedteamActionClose, Status: "state_write_failed",
+		}); aerr != nil {
+			out.Warning = "the close audit row could not be written either: " + aerr.Error()
+		}
+		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", err)
 		return out
 	}
 	out.State, out.Cleaned, out.Reason = state, cleaned, reason
-	st.writeClosingFacts(ctx, sess, out)
-	st.writeAudit(ctx, sess, out, doCleanup)
+	out.Warning = st.writeClosingFacts(ctx, sess, out)
+	if warning := st.writeAudit(ctx, sess, out, doCleanup); warning != "" {
+		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+	}
+	if out.Warning != "" {
+		slog.Error("[redteam] session closed but its record is incomplete", "session", sess.ID, "warning", out.Warning)
+	}
 	if state == db.RedteamStateCleanupFailed {
 		out.Note = "the session could not be cleaned up: an artifact may remain on the target. The operator must be told"
 	}
@@ -236,10 +207,11 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 
 // writeClosingFacts appends the closing foothold fact and the closed capability
 // fact. History is never rewritten.
-func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.RedteamSession, out redteamSettlement) {
+func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.RedteamSession, out redteamSettlement) string {
 	if st.store == nil {
-		return
+		return "no exploration graph is available, so no closing fact was written"
 	}
+	var warnings []string
 	evidence := append(append([]string{}, sess.EvidenceIDs...), out.ExchangeIDs...)
 	payload := map[string]any{
 		"subtype": db.FactSubtypeFoothold, "session_id": sess.ID, "kind": sess.Kind, "state": out.State,
@@ -251,8 +223,12 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 		payload["verified_at"] = redteamNowRFC3339(*sess.VerifiedAt)
 	}
 	payload["expires_at"] = redteamNowRFC3339(sess.ExpiresAt)
-	if id, err := st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil); err == nil && st.intent > 0 {
-		_ = st.store.Link(st.intent, db.RelYields, id)
+	if id, err := st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil); err != nil {
+		warnings = append(warnings, "the closing foothold fact could not be written: "+err.Error())
+	} else if st.intent > 0 {
+		if err := st.store.Link(st.intent, db.RelYields, id); err != nil {
+			warnings = append(warnings, "the closing foothold fact could not be linked: "+err.Error())
+		}
 	}
 	capPayload := map[string]any{
 		"subtype": db.FactSubtypeCapability, "status": "closed",
@@ -263,26 +239,41 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 	if sess.CapabilityNodeID > 0 {
 		capPayload["replaces"] = sess.CapabilityNodeID
 	}
-	_, _ = st.store.AddNode(db.KindFact, capPayload, 0, "confirmed", st.origin, nil)
+	if _, err := st.store.AddNode(db.KindFact, capPayload, 0, "confirmed", st.origin, nil); err != nil {
+		warnings = append(warnings, "the closed capability fact could not be written: "+err.Error())
+	} else if sess.CapabilityNodeID > 0 {
+		// Retire the held capability itself: a closed session must stop looking like
+		// a held power to the goal gate, the chain perceptor and the overview.
+		if err := st.store.SetNodeState(sess.CapabilityNodeID, "superseded"); err != nil {
+			warnings = append(warnings, "the held capability could not be retired: "+err.Error())
+		}
+	}
+	return strings.Join(warnings, "; ")
 }
 
 // writeAudit appends the cleanup and close rows, so the table always explains
 // how a session ended.
-func (st *redteamSettler) writeAudit(ctx context.Context, sess *db.RedteamSession, out redteamSettlement, doCleanup bool) {
+func (st *redteamSettler) writeAudit(ctx context.Context, sess *db.RedteamSession, out redteamSettlement, doCleanup bool) string {
+	var warnings []string
 	if sess.Kind == db.RedteamKindWebshellHTTP && doCleanup {
 		status := "cleaned"
 		if !out.Cleaned {
 			status = "cleanup_failed"
 		}
-		_, _ = st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+		if _, err := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
 			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
 			Action: db.RedteamActionCleanup, Status: status, ExchangeIDs: out.ExchangeIDs,
-		})
+		}); err != nil {
+			warnings = append(warnings, "the cleanup audit row could not be written: "+err.Error())
+		}
 	}
-	_, _ = st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+	if _, err := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
 		SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
 		Action: db.RedteamActionClose, Status: out.State,
-	})
+	}); err != nil {
+		warnings = append(warnings, "the close audit row could not be written: "+err.Error())
+	}
+	return strings.Join(warnings, "; ")
 }
 
 // redteamWebshellCleanup asks the uploaded file to delete itself. It never
@@ -354,7 +345,6 @@ type getshellOpenInput struct {
 	Param          string              `json:"param"`
 	In             string              `json:"in"`
 	Template       string              `json:"template"`
-	Shell          string              `json:"shell"`
 	Upload         *getshellUploadSpec `json:"upload"`
 	ShellURL       string              `json:"shell_url"`
 	ShellParam     string              `json:"shell_param"`
@@ -393,7 +383,6 @@ func (t *ToolSet) getshellOpenTool() actool.CoreTool {
 			"param":            str("cmd_http: the parameter the command goes into"),
 			"in":               map[string]any{"type": "string", "enum": []any{"query", "form", "json", "header", "path"}},
 			"template":         str("cmd_http: the whole value with exactly one {{CMD}}, at most 2048 bytes"),
-			"shell":            str("cmd_http: shell family, default sh"),
 			"upload": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -445,16 +434,9 @@ func runGetShellOpen(ctx context.Context, t *ToolSet, in getshellOpenInput) (*ge
 	if err != nil {
 		return nil, err
 	}
-	handle, taskID, err := redteamStore(t, ctx)
+	handle, _, err := redteamStore(t, ctx)
 	if err != nil {
 		return nil, err
-	}
-	active, err := handle.CountActiveRedteamSessions(ctx, taskID)
-	if err != nil {
-		return nil, fmt.Errorf("the active session count could not be read: %w", err)
-	}
-	if active >= db.MaxActiveRedteamSessions {
-		return nil, fmt.Errorf("this task already has %d active sessions: close one with %s before opening another", active, toolGetShellClose)
 	}
 	seed, err := redteamExchange(ctx, reader, trafficTask, in.SeedExchangeID)
 	if err != nil {
@@ -547,19 +529,23 @@ func openCmdHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traffic.Ac
 		SeedExchangeID: seed.ID, AuthExchangeID: seed.ID,
 		MarkerHash: markerHash(db.RedteamKindCmdHTTP, seed.URL, verdict.OutNonces),
 		ExpiresAt:  expires, EvidenceIDs: out.EvidenceIDs,
-		Cleanup: []byte(fmt.Sprintf(`{"kind":"cmd_http","artifacts":[],"template":%q}`, in.Template)),
+		Cleanup: cmdHTTPCleanupPayload(in.Template),
 	}
 	now := time.Now()
 	sess.VerifiedAt = &now
 	sess.LastUsedAt = &now
-	id, err := handle.CreateRedteamSession(ctx, sess)
+	id, err := handle.CreateRedteamSessionCapped(ctx, sess, db.MaxActiveRedteamSessions)
 	if err != nil {
+		if errors.Is(err, db.ErrRedteamSessionLimit) {
+			return nil, fmt.Errorf("this task already has %d active sessions: close one with %s before opening another", db.MaxActiveRedteamSessions, toolGetShellClose)
+		}
 		return nil, fmt.Errorf("the session could not be recorded: %w", err)
 	}
 	out.SessionID, out.State, out.Verified = id, db.RedteamStateActive, true
 	out.ExpiresAt = redteamNowRFC3339(expires)
+	sess.ID = id
 	if err := getshellRecordVerified(ctx, t, handle, id, &sess, out); err != nil {
-		out.Note = err.Error()
+		return getshellRollbackUnverified(ctx, t, handle, &sess, out, err)
 	}
 	return out, nil
 }
@@ -727,8 +713,19 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 	now := time.Now()
 	sess.VerifiedAt = &now
 	sess.LastUsedAt = &now
-	id, err := handle.CreateRedteamSession(ctx, sess)
+	id, err := handle.CreateRedteamSessionCapped(ctx, sess, db.MaxActiveRedteamSessions)
 	if err != nil {
+		if errors.Is(err, db.ErrRedteamSessionLimit) {
+			// The shell is verified and reachable, but the task is at its session cap.
+			// Remove it now; a silent leftover shell is not acceptable.
+			removed, residue, note, ids := redteamUploadResidue(
+				ctx, verifier, verify, param, filename, shellURL.String(), out.EvidenceIDs)
+			out.EvidenceIDs, out.Removed, out.Residue = ids, removed, residue
+			if !removed {
+				return nil, fmt.Errorf("this task already has %d active sessions and %s", db.MaxActiveRedteamSessions, note)
+			}
+			return nil, fmt.Errorf("this task already has %d active sessions (close one with %s first); the uploaded file was removed again", db.MaxActiveRedteamSessions, toolGetShellClose)
+		}
 		// The shell is verified and reachable, but there is no session row to point
 		// at it. Remove it now; a silent leftover shell is not acceptable.
 		removed, residue, note, ids := redteamUploadResidue(
@@ -741,10 +738,52 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 	}
 	out.SessionID, out.State, out.Verified = id, db.RedteamStateActive, true
 	out.ExpiresAt = redteamNowRFC3339(expires)
+	sess.ID = id
 	if err := getshellRecordVerified(ctx, t, handle, id, &sess, out); err != nil {
-		out.Note = err.Error()
+		return getshellRollbackUnverified(ctx, t, handle, &sess, out, err)
 	}
 	return out, nil
+}
+
+// getshellRollbackUnverified unwinds a session whose foothold fact, capability
+// fact, capability link or open audit row could not be written. A session must
+// never stay active without the evidence that makes it meaningful, and a
+// webshell must never stay on the target because the bookkeeping failed: the
+// caller reports the failure and out.Verified stays false.
+func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
+	sess *db.RedteamSession, out *getshellOpenOutput, cause error) (*getshellOpenOutput, error) {
+	out.Verified = false
+	out.ExpiresAt = ""
+	rec := WireRecorderFrom(ctx)
+	settler := redteamSettler{handle: handle, store: t.ts, origin: t.worker, rec: rec, intent: redteamIntent(ctx)}
+	result := settler.settle(ctx, sess, true)
+	out.State = result.State
+	out.EvidenceIDs = append(out.EvidenceIDs, result.ExchangeIDs...)
+	if result.Warning != "" {
+		out.Note = strings.TrimSpace(out.Note + "; " + result.Warning)
+	}
+	switch result.State {
+	case db.RedteamStateClosed:
+		out.Note = strings.TrimSpace(out.Note + "; the session was closed again because its evidence could not be recorded")
+		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v). The session was closed again; open a new one when the record can be written", out.Kind, cause)
+	case db.RedteamStateCleanupFailed:
+		out.Residue = firstNonEmpty(result.Reason, "the teardown did not complete")
+		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v) and the target could NOT be cleaned up (%s). The operator must check the target", out.Kind, cause, out.Residue)
+	}
+	return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v); the session is %s", out.Kind, cause, result.State)
+}
+
+// cmdHTTPCleanupPayload is the JSON for a cmd_http session. The template is the
+// injection context, not a credential: it is stored so getshell_exec can render a
+// command into it, and it is never returned by getshell_list.
+func cmdHTTPCleanupPayload(template string) json.RawMessage {
+	raw, err := json.Marshal(map[string]any{
+		"kind": "cmd_http", "artifacts": []string{}, "template": template,
+	})
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return raw
 }
 
 // redteamUploadResidue removes a file that may have landed and reports the
@@ -804,6 +843,16 @@ func redteamWebshellCleanupWith(ctx context.Context, verifier *redteamSender, ve
 // taskIDOf is the task attribution string of the run.
 func taskIDOf(ctx context.Context) string { return strings.TrimSpace(wireTaskID(ctx)) }
 
+// redteamEvidenceHooks lets a test fail one specific evidence write of
+// getshell_open. It is nil in production (the same pattern as
+// settingsBeforeSaveLockHook in the server package), so a rollback path can be
+// exercised without a broken database.
+var redteamEvidenceHooks struct {
+	FootholdNode   func() error
+	CapabilityNode func() error
+	AuditRow       func() error
+}
+
 // getshellRecordVerified writes the foothold fact, the execute_command
 // capability and the open action, and links the session to the capability node.
 func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sessionID int64, sess *db.RedteamSession, out *getshellOpenOutput) error {
@@ -821,6 +870,11 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 		"evidence_ids": out.EvidenceIDs,
 	}
 	intent := redteamIntent(ctx)
+	if redteamEvidenceHooks.FootholdNode != nil {
+		if err := redteamEvidenceHooks.FootholdNode(); err != nil {
+			return fmt.Errorf("the foothold fact could not be written: %w", err)
+		}
+	}
 	footholdID, err := t.ts.AddNode(db.KindFact, footholdPayload, 0, "confirmed", t.worker, nil)
 	if err != nil {
 		return fmt.Errorf("the session is open but the foothold fact could not be recorded: %w", err)
@@ -841,6 +895,11 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 		"proving_ids":  []int64{footholdID},
 		"traffic_refs": out.EvidenceIDs,
 	}
+	if redteamEvidenceHooks.CapabilityNode != nil {
+		if err := redteamEvidenceHooks.CapabilityNode(); err != nil {
+			return fmt.Errorf("the execute_command capability could not be recorded: %w", err)
+		}
+	}
 	capID, cerr := t.ts.AddNode(db.KindFact, capPayload, 0, "confirmed", t.worker, nil)
 	if cerr != nil {
 		return fmt.Errorf("the session is open but the execute_command capability could not be recorded: %w", cerr)
@@ -852,6 +911,11 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	_ = t.ts.Link(footholdID, db.RelDerivedFrom, capID)
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, capID)
+	}
+	if redteamEvidenceHooks.AuditRow != nil {
+		if err := redteamEvidenceHooks.AuditRow(); err != nil {
+			return fmt.Errorf("the open audit row could not be written: %w", err)
+		}
 	}
 	if _, err := handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
 		SessionID: sessionID, TaskID: sess.TaskID, IntentID: intent,
@@ -1030,14 +1094,24 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		out.Status, out.Reason = "refused", reason+"; use ask_operator for this"
 		return out, nil
 	}
-	execCount, err := handle.CountRedteamSessionActions(ctx, sess.ID, db.RedteamActionExec)
+	// The execution slot is reserved atomically (count and insert in one
+	// transaction under a per-session lock), so concurrent workers cannot both pass
+	// the cap. The row starts as "pending" and is completed below.
+	actionID, err := handle.ReserveRedteamExec(ctx, sess.ID, sess.TaskID, redteamIntent(ctx),
+		in.Command, db.MaxRedteamExecPerSession)
 	if err != nil {
-		return nil, fmt.Errorf("the execution count could not be read: %w", err)
+		if errors.Is(err, db.ErrRedteamExecLimit) {
+			auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit")
+			out.Status, out.Reason = "refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession)
+			return out, nil
+		}
+		return nil, fmt.Errorf("the execution slot could not be reserved: %w", err)
 	}
-	if execCount >= db.MaxRedteamExecPerSession {
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit")
-		out.Status, out.Reason = "refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession)
-		return out, nil
+	complete := func(status string, outputHash string, outputLen int, ids []string) {
+		if err := handle.CompleteRedteamSessionAction(ctx, actionID, status, ids, outputHash, outputLen); err != nil {
+			out.Reason = strings.TrimSpace(out.Reason + "; the execution audit row could not be completed: " + err.Error())
+			slog.Error("[redteam] exec audit row could not be completed", "action", actionID, "err", err)
+		}
 	}
 	limit := in.MaxOutputBytes
 	if limit <= 0 || limit > db.MaxRedteamOutputBytes {
@@ -1055,22 +1129,23 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	seed, err := redteamExchange(execCtx, reader, trafficTask, sess.SeedExchangeID)
 	if err != nil {
 		_ = handle.SetRedteamSessionState(execCtx, sess.ID, db.RedteamStateStale, nil)
-		auditExecRefusal(ctx, handle, sess, in.Command, "stale:seed_missing")
+		complete("stale:seed_missing", "", 0, nil)
 		out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
 		return out, nil
 	}
 	req, err := getshellExecRequest(execCtx, reader, trafficTask, sess, seed, in.Command)
 	if err != nil {
 		// A rendered command refused by policy, an unusable authentication exchange
-		// or a cross-origin refusal all land here: audited, nothing sent.
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:request")
+		// or a cross-origin refusal all land here: the reserved row records it and
+		// nothing was sent.
+		complete("refused:request", "", 0, nil)
 		out.Status, out.Reason = "refused", err.Error()
 		return out, nil
 	}
 	sender := newRedteamSender(execCtx, toolGetShellExec, req.base)
 	wireReq, err := sender.request(req.request)
 	if err != nil {
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:request")
+		complete("refused:request", "", 0, nil)
 		out.Status, out.Reason = "refused", err.Error()
 		return out, nil
 	}
@@ -1090,7 +1165,7 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 			// A policy or lease refusal sent nothing: the session is still healthy.
 			out.Status, out.Reason = "not_sent", derr.Error()
 		}
-		auditExecRefusal(ctx, handle, sess, in.Command, out.Status)
+		complete(out.Status, "", 0, out.ExchangeIDs)
 		return out, nil
 	}
 	if answer.Status >= 400 {
@@ -1102,7 +1177,7 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 			out.Status, out.Reason = status, reason
 		}
 		out.HTTPStatus = answer.Status
-		auditExecRefusal(ctx, handle, sess, in.Command, out.Status)
+		complete(out.Status, "", 0, out.ExchangeIDs)
 		return out, nil
 	}
 	output := answer.Body
@@ -1126,12 +1201,7 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	}
 	_ = handle.TouchRedteamSession(ctx, sess.ID, now, renewed)
 	_ = handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs)
-	_, _ = handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
-		SessionID: sess.ID, TaskID: sess.TaskID, IntentID: redteamIntent(ctx),
-		Action: db.RedteamActionExec, CommandSHA256: redteamHashHex([]byte(in.Command)),
-		CommandLen: len(in.Command), OutputSHA256: redteamHashHex([]byte(out.Output)),
-		OutputLen: out.OutputBytes, Status: out.Status, ExchangeIDs: out.ExchangeIDs,
-	})
+	complete(out.Status, redteamHashHex([]byte(out.Output)), out.OutputBytes, out.ExchangeIDs)
 	return out, nil
 }
 
@@ -1266,9 +1336,13 @@ func runGetShellClose(ctx context.Context, t *ToolSet, in getshellCloseInput) (*
 	}
 	settler := redteamSettler{handle: handle, store: t.ts, origin: t.worker, rec: rec, intent: redteamIntent(ctx)}
 	result := settler.settle(ctx, sess, doCleanup)
+	note := result.Note
+	if result.Warning != "" {
+		note = strings.TrimSpace(note + "; " + result.Warning)
+	}
 	return &getshellCloseOutput{
 		SessionID: sess.ID, State: result.State, Cleaned: result.Cleaned,
-		Reason: result.Reason, ExchangeIDs: result.ExchangeIDs, Note: result.Note,
+		Reason: result.Reason, ExchangeIDs: result.ExchangeIDs, Note: note,
 	}, nil
 }
 
@@ -1350,13 +1424,23 @@ func getshellSessionSummary(sess *db.RedteamSession) map[string]any {
 
 // --- session expiry and task lifecycle ---
 
-// RedteamExpireStaleSessions marks every session past its expiry as stale. Called
-// once at startup so a restart never resumes a foothold.
-func RedteamExpireStaleSessions(ctx context.Context, handle *db.DB) (int64, error) {
+// RedteamStaleSessionsOnStartup marks every active session stale. Called once at
+// startup: a restart never resumes a foothold, whether or not the lease has
+// expired. Stale sessions can still be closed and cleaned.
+func RedteamStaleSessionsOnStartup(ctx context.Context, handle *db.DB) (int64, error) {
 	if handle == nil {
 		return 0, errors.New("database unavailable")
 	}
-	return handle.ExpireRedteamSessions(ctx, []string{db.RedteamStateActive})
+	return handle.RedteamStaleAllActiveSessions(ctx)
+}
+
+// RedteamStaleTaskSessions marks a task's active sessions stale, so a resumed task
+// opens a fresh foothold instead of reusing the previous run's state.
+func RedteamStaleTaskSessions(ctx context.Context, handle *db.DB, taskID string) (int64, error) {
+	if handle == nil {
+		return 0, errors.New("database unavailable")
+	}
+	return handle.RedteamStaleTaskSessions(ctx, taskID)
 }
 
 // RedteamSessionsForTask lists a task's sessions; used by the task lifecycle
