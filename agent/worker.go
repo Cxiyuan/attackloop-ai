@@ -773,9 +773,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ctx = WithWireRecorder(ctx, w.wireRecorder)
 		ctx = WithWireUpstreamProxy(ctx, w.wireProxy)
 	}
-	if w.redteam != nil {
-		ctx = WithRedteamRuntime(ctx, w.redteam)
-	}
+	// The red-team runtime also carries the operator's global egress proxy: with
+	// traffic capture off there is no WireRuntime to supply it, and a red-team
+	// request must still follow the configured egress path.
+	ctx = withRedteamWireContext(ctx, w.redteam)
 	tsx := NewToolSet(ts, name)
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
 		tsx.SetGateConstantStrict(false)

@@ -11,8 +11,9 @@ import (
 
 // fakeRedteamRuntime is the live switch the tools read on every call.
 type fakeRedteamRuntime struct {
-	on  bool
-	rec WireRecorder
+	on    bool
+	rec   WireRecorder
+	proxy string
 }
 
 func (f fakeRedteamRuntime) Enabled() bool { return f.on }
@@ -23,6 +24,8 @@ func (f fakeRedteamRuntime) Recorder() WireRecorder {
 	}
 	return f.rec
 }
+
+func (f fakeRedteamRuntime) UpstreamProxy() string { return f.proxy }
 
 func redteamContextFor(rt RedteamRuntime) context.Context {
 	ctx := context.Background()

@@ -564,3 +564,75 @@ func TestWAFProfileTTLIsEnforced(t *testing.T) {
 		t.Fatalf("the profile is not listed: %+v", list.Profiles)
 	}
 }
+
+// M3: a confirmed bypass returns the id of the fact it wrote, and passing that id
+// back retries the confirmed transform first, so the second run spends fewer
+// requests.
+func TestWAFBypassReusesTheConfirmedTransform(t *testing.T) {
+	srv := newWAFLabServer(t, "UNION SELECT")
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("benign", "GET", srv.URL+"/search?q=hello", nil, nil, 200, nil, "ok")
+	rec.seed("blocked", "GET", srv.URL+"/search?q=1%20UNION%20SELECT", nil, nil, 403, nil,
+		"Request blocked by the web application firewall")
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+
+	type bypassOutcome struct {
+		ProfileID        int64 `json:"profile_id"`
+		RequestsSent     int   `json:"requests_sent"`
+		SemanticVerified bool  `json:"semantic_verified"`
+		Candidates       []struct {
+			Tamper           string `json:"tamper"`
+			SemanticVerified bool   `json:"semantic_verified"`
+		} `json:"candidates"`
+	}
+	run := func(input map[string]any) bypassOutcome {
+		t.Helper()
+		res := callTool(t, tsx.wafBypassTool(), ctx, input)
+		if res.IsError {
+			t.Fatalf("waf_bypass: %s", res.Flatten())
+		}
+		var out bypassOutcome
+		if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+			t.Fatalf("output: %v %q", err, res.Flatten())
+		}
+		return out
+	}
+
+	first := run(map[string]any{
+		"blocked_exchange_id": "blocked",
+		"benign_exchange_id":  "benign",
+		"mode":                "payload",
+		// The first tamper does not get through; the second one confirms.
+		"tampers": []string{"sqli_keyword_case", "sqli_comment_split"},
+		"verify":  map[string]any{"type": "sqli_boolean", "param": "q", "in": "query"},
+	})
+	if !first.SemanticVerified || first.ProfileID == 0 {
+		t.Fatalf("first run = %+v", first)
+	}
+	confirmed := false
+	for _, c := range first.Candidates {
+		if c.Tamper == "sqli_comment_split" && c.SemanticVerified {
+			confirmed = true
+		}
+	}
+	if !confirmed {
+		t.Fatalf("the confirmed transform was not recorded: %+v", first.Candidates)
+	}
+
+	second := run(map[string]any{
+		"profile_id": first.ProfileID,
+		"mode":       "payload",
+		"verify":     map[string]any{"type": "sqli_boolean", "param": "q", "in": "query"},
+	})
+	if !second.SemanticVerified {
+		t.Fatalf("the second run did not confirm: %+v", second)
+	}
+	if len(second.Candidates) == 0 || second.Candidates[0].Tamper != "sqli_comment_split" {
+		t.Fatalf("the confirmed transform was not tried first: %+v", second.Candidates)
+	}
+	if second.RequestsSent >= first.RequestsSent {
+		t.Fatalf("reuse did not save requests: first %d, second %d", first.RequestsSent, second.RequestsSent)
+	}
+}

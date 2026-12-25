@@ -849,9 +849,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), plannerDefaultTools(p.workDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
-	if p.redteam != nil {
-		ctx = WithRedteamRuntime(ctx, p.redteam)
-	}
+	// Perception only, but the same egress route as the worker.
+	ctx = withRedteamWireContext(ctx, p.redteam)
 	// Read-only red-team perception. The execution tools stay with the worker.
 	base = withRedteamTools(ctx, tsx, base, false)
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)

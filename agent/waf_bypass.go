@@ -74,6 +74,9 @@ type wafCandidate struct {
 // wafBypassOutput is the tool's answer. It names candidates, never "a bypass",
 // unless a semantic oracle confirmed one.
 type wafBypassOutput struct {
+	// ProfileID is the id of the waf_profile fact this run wrote. Pass it back as
+	// profile_id to reuse the confirmed transform; it is 0 when no semantic verdict
+	// was obtained and therefore nothing was written.
 	ProfileID            int64          `json:"profile_id,omitempty"`
 	RequestsSent         int            `json:"requests_sent"`
 	Stopped              string         `json:"stopped,omitempty"`
@@ -90,7 +93,7 @@ func (t *ToolSet) wafBypassTool() actool.CoreTool {
 		Description: "Try a bounded set of deterministic WAF parser-difference transforms on one recorded refused request, then decide with a semantic oracle whether the payload actually reached the application. " +
 			"mode=protocol compiles protocol variants (charset re-encoding, Content-Type parameters, JSON \\uXXXX escapes, legal chunked framing, multipart boundary/Content-Disposition, HPP duplication); mode=payload applies payload tampers and requires verify; mode=combined does protocol first, then payload. " +
 			"At most 24 requests, 60 seconds; it stops on a rate limit or three transport errors. A response that merely differs from the blocked one is a candidate, never a bypass: only semantic_verified=true (a confirmed oracle verdict) may be cited as impact. " +
-			"Give blocked_exchange_id or profile_id.",
+			"Give blocked_exchange_id or profile_id. A confirmed run returns the id of the new profile fact as profile_id: pass it back to spend fewer requests by retrying the confirmed transform first.",
 		Schema: obj(map[string]any{
 			"profile_id":          map[string]any{"type": "integer", "description": "id of a waf_profile fact of this task"},
 			"blocked_exchange_id": str("or the recorded exchange that was refused"),
@@ -358,7 +361,10 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	}
 
 	if t.ts != nil && out.SemanticVerified {
-		wafRecordBypassFact(t, in, profile, blocked, out)
+		out.ProfileID = wafRecordBypassFact(t, in, profile, blocked, out)
+		if out.ProfileID == 0 {
+			out.Note += "; the bypass result could not be recorded as a fact, so it cannot be reused by profile_id"
+		}
 	}
 	return out, nil
 }
@@ -366,7 +372,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 // wafRecordBypassFact appends a new profile fact with the confirmed transforms.
 // The earlier profile fact is left untouched (history is never rewritten); the
 // new fact supersedes it by id.
-func wafRecordBypassFact(t *ToolSet, in wafBypassInput, profile wire.WAFProfile, blocked traffic.AccessExchange, out *wafBypassOutput) {
+func wafRecordBypassFact(t *ToolSet, in wafBypassInput, profile wire.WAFProfile, blocked traffic.AccessExchange, out *wafBypassOutput) int64 {
 	now := time.Now()
 	payload := map[string]any{
 		"subtype":           db.FactSubtypeWAFProfile,
@@ -411,9 +417,11 @@ func wafRecordBypassFact(t *ToolSet, in wafBypassInput, profile wire.WAFProfile,
 	if in.ProfileID > 0 {
 		payload["supersedes"] = in.ProfileID
 	}
-	if _, err := t.ts.AddNode(db.KindFact, payload, 0, "confirmed", t.worker, nil); err != nil {
-		out.Note += "; the bypass result could not be recorded as a fact"
+	id, err := t.ts.AddNode(db.KindFact, payload, 0, "confirmed", t.worker, nil)
+	if err != nil {
+		return 0
 	}
+	return id
 }
 
 // wafResolveRun resolves the refused request and its benign baseline.

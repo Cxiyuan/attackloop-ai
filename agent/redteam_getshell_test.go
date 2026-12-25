@@ -31,6 +31,10 @@ type shellLab struct {
 	// execStatus makes the injectable endpoint answer that status instead of
 	// running anything.
 	execStatus int
+	// rejectUpload makes the upload endpoint answer 400. storeOnReject keeps the
+	// file anyway, so the residue path has something to remove.
+	rejectUpload  bool
+	storeOnReject bool
 	// headers records every request header set the lab received, for the
 	// cross-origin and credential-leak assertions.
 	headers []http.Header
@@ -82,8 +86,14 @@ func (s *shellLab) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		s.files[name] = content
+		if !s.rejectUpload || s.storeOnReject {
+			s.files[name] = content
+		}
 		s.mu.Unlock()
+		if s.rejectUpload {
+			w.WriteHeader(400)
+			return
+		}
 		_, _ = io.WriteString(w, "uploaded")
 	case strings.HasPrefix(r.URL.Path, "/uploads/"):
 		name := strings.TrimPrefix(r.URL.Path, "/uploads/")
@@ -409,6 +419,10 @@ func TestGetShellCmdHTTPOpenExecClose(t *testing.T) {
 	}
 	if reopened.State != "closed" || reopened.Note == "" {
 		t.Fatalf("second close = %+v", reopened)
+	}
+	// B5.6: the answer is the recorded outcome, not a fresh claim.
+	if !reopened.Cleaned {
+		t.Fatalf("second close reported cleaned=false for a session closed after a clean teardown: %+v", reopened)
 	}
 }
 
@@ -991,3 +1005,162 @@ func TestRedteamSettleTaskWithoutEvidenceStoreRecordsResidue(t *testing.T) {
 		t.Fatalf("settle with an unusable auth = closed %d failed %d", closed, failed)
 	}
 }
+
+// M1: every getshell_open branch that can leave a file behind must try to remove
+// it. Here the upload endpoint answers 400 but keeps the file.
+func TestGetShellUploadRejectionStillRemovesTheFile(t *testing.T) {
+	lab := newShellLab(t)
+	lab.rejectUpload = true
+	lab.storeOnReject = true
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
+
+	opened := webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
+	if !opened.isError {
+		t.Fatalf("a rejected upload must not open a session: %+v", opened)
+	}
+	if !opened.Removed {
+		t.Fatalf("the upload was rejected but the file was not removed: %+v", opened)
+	}
+	if lab.hasFile("avatar.php") {
+		t.Fatal("the uploaded file is still on the target")
+	}
+	if sessions, _ := store.RedteamSessions(context.Background(), nil, 10); len(sessions) != 0 {
+		t.Fatalf("%d sessions opened for a rejected upload", len(sessions))
+	}
+}
+
+// M2: once the session is resolved, every refusal and failure leaves an exec
+// audit row whose status carries the reason, and no command text.
+func TestGetShellExecAuditsEveryRefusal(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", "http://127.0.0.1:1/x?host=127.0.0.1", nil, nil, 200, nil, "x")
+
+	newSession := func(edit func(*db.RedteamSession)) int64 {
+		sess := dbSession(store, redteamTaskID(store), db.RedteamKindCmdHTTP, db.RedteamStateActive)
+		if edit != nil {
+			edit(&sess)
+		}
+		id, err := handle.CreateRedteamSession(context.Background(), sess)
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		return id
+	}
+	exec := func(id int64, command string) *getshellExecOutput {
+		t.Helper()
+		out, err := runGetShellExec(redteamCtx(rec, true, store), NewToolSet(store, "worker"),
+			getshellExecInput{SessionID: id, Command: command})
+		if err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		return out
+	}
+	// The rendered template is a command too: a hostile stored template is refused.
+	hostile := newSession(func(s *db.RedteamSession) { s.RenderTemplate = "id; rm -rf / # {{CMD}}" })
+	if out := exec(hostile, "id"); out.Status != "refused" {
+		t.Fatalf("hostile template status = %q", out.Status)
+	}
+	// The seed exchange is gone.
+	lost := newSession(func(s *db.RedteamSession) { s.SeedExchangeID = "missing-seed" })
+	if out := exec(lost, "id"); out.Status != "stale" {
+		t.Fatalf("missing seed status = %q", out.Status)
+	}
+	// The execution limit.
+	capped := newSession(nil)
+	for i := 0; i < db.MaxRedteamExecPerSession; i++ {
+		if _, err := handle.AddRedteamSessionAction(context.Background(), db.RedteamSessionAction{
+			SessionID: capped, TaskID: redteamTaskID(store), Action: db.RedteamActionExec,
+			Status: "ok", CommandSHA256: "x", CommandLen: 1,
+		}); err != nil {
+			t.Fatalf("seed exec rows: %v", err)
+		}
+	}
+	if out := exec(capped, "id"); out.Status != "refused" {
+		t.Fatalf("exec limit status = %q", out.Status)
+	}
+	// A session that is no longer active.
+	closed := newSession(func(s *db.RedteamSession) { s.State = db.RedteamStateClosed })
+	if out := exec(closed, "id"); out.Status != "refused" {
+		t.Fatalf("closed session status = %q", out.Status)
+	}
+
+	for name, tc := range map[string]struct {
+		id     int64
+		status string
+	}{
+		"hostile template": {hostile, "refused:request"},
+		"missing seed":     {lost, "stale:seed_missing"},
+		"exec limit":       {capped, "refused:exec_limit"},
+		"not active":       {closed, "refused:not_active"},
+	} {
+		var got string
+		if err := handle.QueryRow(`SELECT status FROM redteam_session_actions
+WHERE session_id=$1 AND action='exec' ORDER BY id DESC LIMIT 1`, tc.id).Scan(&got); err != nil {
+			t.Fatalf("%s: read audit row: %v", name, err)
+		}
+		if got != tc.status {
+			t.Fatalf("%s: audit status = %q, want %q", name, got, tc.status)
+		}
+		var command string
+		if err := handle.QueryRow(`SELECT COALESCE(command_sha256,'') FROM redteam_session_actions
+WHERE session_id=$1 AND action='exec' ORDER BY id DESC LIMIT 1`, tc.id).Scan(&command); err != nil {
+			t.Fatalf("%s: read command digest: %v", name, err)
+		}
+		if command == "" || strings.Contains(command, "id;") {
+			t.Fatalf("%s: command column = %q, want a digest", name, command)
+		}
+	}
+}
+
+// The failure classification is what keeps a healthy session alive: only the
+// kinds that say something about the session mark it stale.
+func TestRedteamSessionUnhealthyClassification(t *testing.T) {
+	for _, kind := range []string{redteamFailureTransport, redteamFailureNotRecorded, redteamFailureIncomplete} {
+		if !redteamSessionUnhealthy(kind) {
+			t.Fatalf("%s must mark the session stale", kind)
+		}
+	}
+	for _, kind := range []string{
+		redteamFailurePolicy, redteamFailureLease, redteamFailureNotSent,
+		redteamFailureRateLimited, redteamFailureBudget, "",
+	} {
+		if redteamSessionUnhealthy(kind) {
+			t.Fatalf("%s must leave the session healthy", kind)
+		}
+	}
+}
+
+// R1: the red-team runtime carries the operator's global egress proxy, so a run
+// with traffic capture off still follows the configured egress path.
+func TestRedteamRuntimeCarriesTheGlobalProxy(t *testing.T) {
+	rec := &fakeWireRecorder{}
+	ctx := withRedteamWireContext(context.Background(), fakeRedteamRuntime{
+		on: true, rec: rec, proxy: "socks5://127.0.0.1:1080",
+	})
+	if got := WireUpstreamProxyFrom(ctx); got != "socks5://127.0.0.1:1080" {
+		t.Fatalf("proxy = %q", got)
+	}
+	if rt := RedteamRuntimeFrom(ctx); rt == nil || !rt.Enabled() {
+		t.Fatal("the runtime was not attached")
+	}
+	// No proxy configured: the context stays direct.
+	plain := withRedteamWireContext(context.Background(), fakeRedteamRuntime{on: true, rec: rec})
+	if got := WireUpstreamProxyFrom(plain); got != "" {
+		t.Fatalf("proxy = %q, want direct", got)
+	}
+	// A live WireRuntime still wins, as it does with traffic capture on.
+	live := WithWireRuntime(plain, liveTestWireRuntime{proxy: "http://127.0.0.1:3128"})
+	if got := WireUpstreamProxyFrom(live); got != "http://127.0.0.1:3128" {
+		t.Fatalf("live runtime proxy = %q", got)
+	}
+}
+
+// liveTestWireRuntime is the capture-on side of the same resolution.
+type liveTestWireRuntime struct{ proxy string }
+
+func (l liveTestWireRuntime) Recorder() WireRecorder { return nil }
+func (l liveTestWireRuntime) UpstreamProxy() string  { return l.proxy }

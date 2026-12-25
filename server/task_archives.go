@@ -189,6 +189,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
 	}
+	// The archive removes the live task rows: settle the GetShell sessions first,
+	// so a webshell is not left on the target with nothing pointing at it.
+	s.redteamSettleTaskBeforeRemoval(s.ctx, taskID)
 	if err := s.releaseTaskSandbox(s.ctx, taskID); err != nil {
 		return err
 	}
@@ -290,6 +293,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}
 	}
 	committed = true
+	s.dropRedteamSessionRows(taskID)
 	removePackage = s.archiveStore != nil
 	if remoteJournal != "" {
 		// The journal also covers a crash after database commit but before local

@@ -21,6 +21,10 @@ import (
 type RedteamRuntime interface {
 	Enabled() bool
 	Recorder() WireRecorder
+	// UpstreamProxy returns the operator's global egress proxy for target
+	// traffic ("" = direct). Red-team requests use it even while global traffic
+	// capture is off, so a run never silently bypasses the configured egress path.
+	UpstreamProxy() string
 }
 
 type redteamRuntimeKey struct{}
@@ -28,6 +32,18 @@ type redteamRuntimeKey struct{}
 // WithRedteamRuntime attaches the live red-team resolver to ctx.
 func WithRedteamRuntime(ctx context.Context, rt RedteamRuntime) context.Context {
 	return context.WithValue(ctx, redteamRuntimeKey{}, rt)
+}
+
+// withRedteamWireContext attaches the red-team runtime and, when the operator
+// configured one, the global egress proxy for the run's wire client. It is the
+// single place both are bound, so a red-team request and the harness's other
+// wire tools can never disagree about the egress route.
+func withRedteamWireContext(ctx context.Context, rt RedteamRuntime) context.Context {
+	if rt == nil {
+		return ctx
+	}
+	ctx = WithRedteamRuntime(ctx, rt)
+	return WithWireUpstreamProxy(ctx, rt.UpstreamProxy())
 }
 
 // RedteamRuntimeFrom returns the red-team resolver attached to ctx, if any.

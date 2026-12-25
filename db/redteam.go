@@ -464,3 +464,21 @@ func (d *DB) RedteamTasksWithActiveSessions(ctx context.Context) ([]string, erro
 	}
 	return out, rows.Err()
 }
+
+// DeleteRedteamSessionsForTask removes a deleted or archived task's session rows
+// (the actions cascade). The settlement has already written the residue note to
+// the server log, which is the audit trail that outlives the task.
+func (d *DB) DeleteRedteamSessionsForTask(ctx context.Context, taskID string) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return 0, errors.New("task id is required")
+	}
+	res, err := d.ExecContext(ctx, `DELETE FROM redteam_sessions WHERE task_id=$1`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

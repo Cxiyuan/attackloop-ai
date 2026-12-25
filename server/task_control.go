@@ -151,34 +151,48 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 // the final control boundary.
 func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
 	out, err := s.applyTaskControlInner(t, action, pauseCause, check)
-	if err == nil && t != nil {
-		switch action {
-		case "pause", "stop", "delete":
-			// A GetShell session is state on the target. Settle it when the task
-			// stops owning it, and never block the control operation on it.
-			s.redteamCleanupTask(t.ID)
-		}
+	if err == nil && t != nil && action == "pause" {
+		// A GetShell session is state on the target, so a pause settles it. The
+		// settle runs off the control path: a batch pause must not wait ten seconds
+		// per task, and the residue note reaches the operator log either way.
+		// "stop" is not an action of this API (see controlTask); "delete" and
+		// "archive" settle synchronously before the task data is removed.
+		go s.redteamCleanupTask(t.ID)
 	}
 	return out, err
 }
 
-// redteamCleanupTask settles the GetShell sessions of a task that is being
-// paused, stopped or deleted.
-//
-// It runs whatever the exploitation switch says now: a session that exists is
-// state on the target and must be settled. The task's own scope context is used
-// for the teardown request; when that context is unavailable the session is
-// recorded as cleanup_failed with an operator-visible residue note instead of a
-// claim that it was cleaned.
+// redteamCleanupTask settles the task's sessions on a detached context. It runs
+// whatever the exploitation switch says now: a session that exists is state on
+// the target and must be settled. The task's own scope context is used for the
+// teardown request; when it is unavailable the session is recorded as
+// cleanup_failed with an operator-visible residue note instead of a claim that it
+// was cleaned.
 func (s *Server) redteamCleanupTask(taskID string) {
+	s.redteamSettleTask(context.Background(), taskID, false)
+}
+
+// redteamSettleTaskBeforeRemoval settles the task's sessions before its data is
+// deleted or archived. It is synchronous on purpose: once the task rows are
+// gone, an orphan session row could no longer be explained or cleaned.
+func (s *Server) redteamSettleTaskBeforeRemoval(ctx context.Context, taskID string) {
+	s.redteamSettleTask(ctx, taskID, true)
+}
+
+// redteamSettleTask settles every active session of one task. It never depends
+// on the exploitation switch: a session that exists is state on the target.
+func (s *Server) redteamSettleTask(parent context.Context, taskID string, beforeRemoval bool) {
 	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
 	defer cancel()
 	if s.engine != nil {
 		ctx = s.engine.withTaskSandbox(ctx, taskID)
 	}
+	// Target traffic follows the operator's global egress proxy here too, exactly
+	// as the agent's wire tools do.
+	ctx = agent.WithWireUpstreamProxy(ctx, s.m.GlobalProxy())
 	var rec agent.WireRecorder
 	if s.m.traffic != nil {
 		rec = s.m.traffic
@@ -187,7 +201,7 @@ func (s *Server) redteamCleanupTask(taskID string) {
 	if failed == 0 && note == "" {
 		return
 	}
-	slog.Warn("[redteam] task session settlement incomplete", "task", taskID, "closed", closed, "failed", failed, "note", note)
+	slog.Warn("[redteam] task session settlement incomplete", "task", taskID, "closed", closed, "failed", failed, "before_removal", beforeRemoval, "note", note)
 	if _, err := s.m.pg.InsertLogContext(ctx, "warn", "redteam", fmt.Sprintf("task %s: %s", taskID, note)); err != nil {
 		slog.Warn("[redteam] residue note could not be written to the log", "task", taskID, "err", err)
 	}

@@ -863,6 +863,15 @@ func (r liveRedteamRuntime) Enabled() bool {
 	return r.s.m.RedteamExploitationEnabled()
 }
 
+// UpstreamProxy is the operator's global egress proxy for all target traffic.
+// Red-team requests follow it even while global traffic capture is off.
+func (r liveRedteamRuntime) UpstreamProxy() string {
+	if r.s == nil || r.s.m == nil {
+		return ""
+	}
+	return r.s.m.GlobalProxy()
+}
+
 func (r liveRedteamRuntime) Recorder() agent.WireRecorder {
 	if r.s == nil || r.s.m == nil || r.s.m.traffic == nil {
 		return nil

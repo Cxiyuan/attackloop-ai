@@ -1,0 +1,141 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
+)
+
+// redteamLifecycleSession builds one active session row for the archive/delete
+// fixtures. taskID is the server task id, expID its exploration.
+func redteamLifecycleSession(taskID string, expID int64, kind string) db.RedteamSession {
+	now := time.Now()
+	verified := now
+	return db.RedteamSession{
+		TaskID: taskID, ExplorationID: expID, IntentID: 7,
+		Kind: kind, State: db.RedteamStateActive,
+		Host: "127.0.0.1", URL: "http://127.0.0.1/x", Method: "GET",
+		Param: "cmd", Location: "query",
+		SeedExchangeID: "seed", AuthExchangeID: "seed",
+		MarkerHash: "deadbeef", VerifiedAt: &verified, ExpiresAt: now.Add(time.Hour),
+		Cleanup: []byte(`{}`),
+	}
+}
+
+// redteamSessionRows counts the session rows still stored for a task.
+func redteamSessionRows(t *testing.T, s *Server, taskID string) int {
+	t.Helper()
+	var n int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM redteam_sessions WHERE task_id=$1`, taskID).Scan(&n); err != nil {
+		t.Fatalf("count sessions: %v", err)
+	}
+	return n
+}
+
+// redteamResidueLogged reports whether the settlement wrote an operator-visible
+// residue note for the task into the server log.
+func redteamResidueLogged(t *testing.T, s *Server, taskID string) bool {
+	t.Helper()
+	var n int
+	if err := s.m.pg.QueryRow(
+		`SELECT count(*) FROM server_logs WHERE tag='redteam' AND text LIKE '%'||$1||'%' AND text LIKE '%getshell residue%'`,
+		taskID).Scan(&n); err != nil {
+		t.Fatalf("count residue logs: %v", err)
+	}
+	return n > 0
+}
+
+// Deleting a task must settle its GetShell sessions before the data is removed:
+// a cmd_http session closes (no artifact), a webshell session cannot be cleaned
+// without a traffic store and leaves a residue note the operator can see.
+func TestDeleteTaskSettlesRedteamSessions(t *testing.T) {
+	s, task, _, _ := newArchiveSandboxFixture(t)
+	client := &recordingSandboxClient{}
+	s.sandboxClient = client
+	s.engine.SetSandbox(client, sandbox.ModeRequired, "")
+	s.chatBusy = map[string]bool{}
+	s.chatCancel = map[string]context.CancelCauseFunc{}
+
+	expID := task.ExpID
+	cmd := redteamLifecycleSession(task.ID, expID, db.RedteamKindCmdHTTP)
+	file := redteamLifecycleSession(task.ID, expID, db.RedteamKindWebshellHTTP)
+	if _, err := s.m.pg.CreateRedteamSession(context.Background(), cmd); err != nil {
+		t.Fatalf("create cmd_http session: %v", err)
+	}
+	if _, err := s.m.pg.CreateRedteamSession(context.Background(), file); err != nil {
+		t.Fatalf("create webshell session: %v", err)
+	}
+	if n := redteamSessionRows(t, s, task.ID); n != 2 {
+		t.Fatalf("fixture sessions = %d, want 2", n)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/tasks/"+task.ID, strings.NewReader(`{"delete_files":true}`))
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	s.pgDeleteTask(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete: HTTP %d %s", rec.Code, rec.Body.String())
+	}
+	// The settlement ran before the rows were dropped: the webshell residue is in
+	// the operator log and names the session.
+	if !redteamResidueLogged(t, s, task.ID) {
+		t.Fatal("no residue note was written for the webshell session")
+	}
+	// The deleted task leaves no orphan session rows behind.
+	if n := redteamSessionRows(t, s, task.ID); n != 0 {
+		t.Fatalf("orphan session rows after delete: %d", n)
+	}
+}
+
+// Archiving removes the live task rows too, so the same settlement runs first.
+func TestArchiveTaskSettlesRedteamSessions(t *testing.T) {
+	s, task, id, _ := newArchiveSandboxFixture(t)
+	client := &archiveSandboxClient{deleteFn: func(context.Context, string) error { return nil }}
+	s.sandboxClient = client
+	if _, err := s.m.pg.CreateRedteamSession(context.Background(),
+		redteamLifecycleSession(task.ID, task.ExpID, db.RedteamKindWebshellHTTP)); err != nil {
+		t.Fatalf("create webshell session: %v", err)
+	}
+	if _, err := s.m.pg.QueueTaskArchive(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	if !redteamResidueLogged(t, s, task.ID) {
+		t.Fatal("no residue note was written for the archived task's webshell session")
+	}
+	if n := redteamSessionRows(t, s, task.ID); n != 0 {
+		t.Fatalf("orphan session rows after archive: %d", n)
+	}
+}
+
+// Turning the exploitation switch off settles every active session, because the
+// tools that could close one are gone from that moment.
+func TestSwitchOffSettlesEveryActiveSession(t *testing.T) {
+	s, task, _, _ := newArchiveSandboxFixture(t)
+	s.sandboxClient = &recordingSandboxClient{}
+	s.engine.SetSandbox(s.sandboxClient, sandbox.ModeRequired, "")
+	if _, err := s.m.pg.CreateRedteamSession(context.Background(),
+		redteamLifecycleSession(task.ID, task.ExpID, db.RedteamKindWebshellHTTP)); err != nil {
+		t.Fatalf("create webshell session: %v", err)
+	}
+	s.redteamSettleAllTasks()
+	if !redteamResidueLogged(t, s, task.ID) {
+		t.Fatal("switch-off did not record the webshell residue")
+	}
+	// The rows stay (the task still exists) but no session is active any more.
+	sessions, err := s.m.pg.RedteamSessionsByTask(context.Background(), task.ID, []string{db.RedteamStateActive}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("switch-off left %d active sessions", len(sessions))
+	}
+}

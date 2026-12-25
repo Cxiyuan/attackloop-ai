@@ -664,11 +664,17 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 		out.EvidenceIDs = append(out.EvidenceIDs, shown.ExchangeID)
 	}
 	if derr != nil {
+		// The upload may have reached the target even though the answer is unusable:
+		// try to remove it and report what really happened.
 		out.Verdict, out.Reason = MarkerNotSent, "the upload request was not completed: "+derr.Error()
+		out.Removed, out.Residue, out.Note, out.EvidenceIDs = redteamUploadResidue(
+			ctx, verifier, verify, param, filename, shellURL.String(), out.EvidenceIDs)
 		return out, nil
 	}
 	if shown.Status < 200 || shown.Status > 399 {
 		out.Verdict, out.Reason = "upload_rejected", fmt.Sprintf("the upload answered status %d", shown.Status)
+		out.Removed, out.Residue, out.Note, out.EvidenceIDs = redteamUploadResidue(
+			ctx, verifier, verify, param, filename, shellURL.String(), out.EvidenceIDs)
 		return out, nil
 	}
 
@@ -697,15 +703,8 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 		// The file may have landed even though it does not execute. Try to remove
 		// it with the token we just generated, and report what really happened
 		// instead of leaving a shell behind silently.
-		cleaned, cleanupReason, ids := redteamWebshellCleanupWith(ctx, verifier, verify, param, shellURL.String())
-		out.EvidenceIDs = append(out.EvidenceIDs, ids...)
-		out.Removed = cleaned
-		if cleaned {
-			out.Note = "the uploaded file was removed again"
-		} else {
-			out.Residue = filename + " at " + shellURL.String() + ": " + cleanupReason
-			out.Note = "the uploaded file could NOT be removed (" + cleanupReason + "); the operator must remove " + filename + " on the target"
-		}
+		out.Removed, out.Residue, out.Note, out.EvidenceIDs = redteamUploadResidue(
+			ctx, verifier, verify, param, filename, shellURL.String(), out.EvidenceIDs)
 		return out, nil
 	}
 	authExchange := ""
@@ -730,7 +729,15 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 	sess.LastUsedAt = &now
 	id, err := handle.CreateRedteamSession(ctx, sess)
 	if err != nil {
-		return nil, fmt.Errorf("the session could not be recorded: %w", err)
+		// The shell is verified and reachable, but there is no session row to point
+		// at it. Remove it now; a silent leftover shell is not acceptable.
+		removed, residue, note, ids := redteamUploadResidue(
+			ctx, verifier, verify, param, filename, shellURL.String(), out.EvidenceIDs)
+		out.EvidenceIDs, out.Removed, out.Residue = ids, removed, residue
+		if !removed {
+			return nil, fmt.Errorf("the shell verified but the session could not be recorded (%v) and %s", err, note)
+		}
+		return nil, fmt.Errorf("the shell verified but the session could not be recorded (%v); the uploaded file was removed again", err)
 	}
 	out.SessionID, out.State, out.Verified = id, db.RedteamStateActive, true
 	out.ExpiresAt = redteamNowRFC3339(expires)
@@ -738,6 +745,26 @@ func openWebshellHTTP(ctx context.Context, t *ToolSet, handle *db.DB, seed traff
 		out.Note = err.Error()
 	}
 	return out, nil
+}
+
+// redteamUploadResidue removes a file that may have landed and reports the
+// outcome honestly. Every branch of getshell_open that can leave a file behind
+// goes through it, so a leftover webshell is never silent.
+func redteamUploadResidue(ctx context.Context, verifier *redteamSender, verify traffic.AccessExchange,
+	param, filename, shellURL string, evidence []string) (removed bool, residue, note string, ids []string) {
+	cleaned, reason, cleanupIDs := redteamWebshellCleanupWith(ctx, verifier, verify, param, shellURL)
+	ids = append(append([]string{}, evidence...), cleanupIDs...)
+	if cleaned {
+		note = "the uploaded file was removed again"
+		if reason != "" {
+			note += " (" + reason + ")"
+		}
+		return true, "", note, ids
+	}
+	return false,
+		filename + " at " + shellURL + ": " + reason,
+		"the upload may have landed and could NOT be removed (" + reason + "); the operator must remove " + filename + " on the target",
+		ids
 }
 
 // redteamWebshellCleanupWith runs the self-delete over an already built verifier
@@ -987,11 +1014,14 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	out := &getshellExecOutput{SessionID: in.SessionID, ExchangeIDs: []string{}}
 	now := time.Now()
 	if sess.State != db.RedteamStateActive {
+		// The session is resolved, so every refusal from here on is audited.
+		auditExecRefusal(ctx, handle, sess, in.Command, "refused:not_active")
 		out.Status, out.Reason = "refused", "the session is "+sess.State+", not active"
 		return out, nil
 	}
 	if redteamSessionExpired(sess, now) {
 		_ = handle.SetRedteamSessionState(ctx, sess.ID, db.RedteamStateStale, nil)
+		auditExecRefusal(ctx, handle, sess, in.Command, "refused:expired")
 		out.Status, out.Reason = "refused", "the session expired; it was marked stale. Open a new one"
 		return out, nil
 	}
@@ -1005,6 +1035,7 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		return nil, fmt.Errorf("the execution count could not be read: %w", err)
 	}
 	if execCount >= db.MaxRedteamExecPerSession {
+		auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit")
 		out.Status, out.Reason = "refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession)
 		return out, nil
 	}
@@ -1024,17 +1055,22 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	seed, err := redteamExchange(execCtx, reader, trafficTask, sess.SeedExchangeID)
 	if err != nil {
 		_ = handle.SetRedteamSessionState(execCtx, sess.ID, db.RedteamStateStale, nil)
+		auditExecRefusal(ctx, handle, sess, in.Command, "stale:seed_missing")
 		out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
 		return out, nil
 	}
 	req, err := getshellExecRequest(execCtx, reader, trafficTask, sess, seed, in.Command)
 	if err != nil {
+		// A rendered command refused by policy, an unusable authentication exchange
+		// or a cross-origin refusal all land here: audited, nothing sent.
+		auditExecRefusal(ctx, handle, sess, in.Command, "refused:request")
 		out.Status, out.Reason = "refused", err.Error()
 		return out, nil
 	}
 	sender := newRedteamSender(execCtx, toolGetShellExec, req.base)
 	wireReq, err := sender.request(req.request)
 	if err != nil {
+		auditExecRefusal(ctx, handle, sess, in.Command, "refused:request")
 		out.Status, out.Reason = "refused", err.Error()
 		return out, nil
 	}
