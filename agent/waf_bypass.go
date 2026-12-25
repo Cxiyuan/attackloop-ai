@@ -159,6 +159,7 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 	}
 	// The wall clock, not only the request count: every request below inherits this
 	// deadline, so a slow target cannot stretch one call past the budget.
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, wafBypassTimeout)
 	defer cancel()
 	blocked, benign, err := wafResolveRun(ctx, t, reader, taskID, in)
@@ -355,11 +356,18 @@ func runWAFBypass(ctx context.Context, t *ToolSet, in wafBypassInput) (*wafBypas
 		}
 	}
 	out.RequestsSent = sender.sent()
-	if out.Stopped == "" && ctx.Err() != nil {
-		out.Stopped = "timeout"
-	}
 	if out.Stopped == "" {
-		out.Stopped = wafBypassStopReason(sender, budget)
+		// The wall clock is the binding constraint: when the budget is spent, say so
+		// even if the last requests also failed because of it (a transport failure
+		// caused by the deadline is still a timeout).
+		switch {
+		case ctx.Err() != nil || time.Since(started) >= wafBypassTimeout:
+			out.Stopped = "timeout"
+		case sender.exhausted():
+			out.Stopped = "budget"
+		case sender.stopped() != "":
+			out.Stopped = sender.stopped()
+		}
 	}
 	switch {
 	case out.SemanticVerified:
@@ -569,16 +577,6 @@ func wafObservedSignatureOfAnswer(answer traffic.AccessAnswer) string {
 		Headers: wafHeadersOf(answer.Headers),
 		Body:    answer.Body,
 	})
-}
-
-func wafBypassStopReason(sender *redteamSender, budget int) string {
-	switch {
-	case sender.exhausted():
-		return "budget"
-	case sender.stopped() != "":
-		return sender.stopped()
-	}
-	return ""
 }
 
 // wafConfirmedTransforms reads the variants and tampers a previous run already
