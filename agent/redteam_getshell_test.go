@@ -669,6 +669,44 @@ func webshellOpen(t *testing.T, tsx *ToolSet, ctx context.Context, lab *shellLab
 	return view
 }
 
+// activeFootholdFacts lists the foothold facts that still claim an active session.
+func activeFootholdFacts(t *testing.T, store *db.ExplorationStore) []int64 {
+	t.Helper()
+	nodes, err := store.FactsBySubtype(db.FactSubtypeFoothold)
+	if err != nil {
+		t.Fatalf("read foothold facts: %v", err)
+	}
+	var out []int64
+	for _, n := range nodes {
+		var p struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(n.Payload, &p) == nil && p.State == db.RedteamStateActive {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
+// heldCapabilityFacts lists the capabilities that still claim to be held.
+func heldCapabilityFacts(t *testing.T, store *db.ExplorationStore) []int64 {
+	t.Helper()
+	nodes, err := store.FactsBySubtype(db.FactSubtypeCapability)
+	if err != nil {
+		t.Fatalf("read capability facts: %v", err)
+	}
+	var out []int64
+	for _, n := range nodes {
+		var p struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(n.Payload, &p) == nil && p.Status == "held" {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
 type actoolResultView struct {
 	SessionID int64  `json:"session_id"`
 	Verified  bool   `json:"verified"`
@@ -1187,8 +1225,10 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 			if out.State != db.RedteamStateClosed {
 				t.Fatalf("cmd_http rollback state = %q, want closed", out.State)
 			}
-			if facts, _ := store.FactsBySubtype("foothold"); len(facts) != 0 {
-				t.Fatalf("a foothold fact survived the rollback: %d", len(facts))
+			// The settlement writes the closing record; what must not survive is an
+			// active foothold for a rolled-back session.
+			for _, n := range activeFootholdFacts(t, store) {
+				t.Fatalf("an active foothold fact survived the rollback: node %d", n)
 			}
 		}},
 		{"capability", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
@@ -1197,8 +1237,8 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 			if out.State != db.RedteamStateClosed {
 				t.Fatalf("capability rollback state = %q, want closed", out.State)
 			}
-			if caps, _ := store.FactsBySubtype("capability"); len(caps) != 0 {
-				t.Fatalf("a capability fact survived the rollback: %d", len(caps))
+			for _, n := range heldCapabilityFacts(t, store) {
+				t.Fatalf("a held capability survived the rollback: node %d", n)
 			}
 		}},
 		{"audit", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {

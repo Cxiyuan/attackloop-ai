@@ -754,6 +754,14 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 	sess *db.RedteamSession, out *getshellOpenOutput, cause error) (*getshellOpenOutput, error) {
 	out.Verified = false
 	out.ExpiresAt = ""
+	if out.FootholdID > 0 && t.ts != nil {
+		// The foothold fact was already written when a later step failed. Retire it,
+		// so no reader sees an "active" foothold for a session that was rolled back;
+		// the settlement below writes the closing record.
+		if err := t.ts.SetNodeState(out.FootholdID, "superseded"); err != nil {
+			out.Note = strings.TrimSpace(out.Note + "; the rolled-back foothold fact could not be retired: " + err.Error())
+		}
+	}
 	rec := WireRecorderFrom(ctx)
 	settler := redteamSettler{handle: handle, store: t.ts, origin: t.worker, rec: rec, intent: redteamIntent(ctx)}
 	result := settler.settle(ctx, sess, true)
