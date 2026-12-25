@@ -659,6 +659,10 @@ func webshellOpen(t *testing.T, tsx *ToolSet, ctx context.Context, lab *shellLab
 	})
 	var view actoolResultView
 	if err := json.Unmarshal([]byte(res.Flatten()), &view); err != nil {
+		// A refused open returns a plain message, not the JSON shape.
+		if res.IsError {
+			return actoolResultView{isError: true}
+		}
 		t.Fatalf("open output: %v %q", err, res.Flatten())
 	}
 	view.isError = res.IsError
@@ -1224,6 +1228,7 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 			tc.hook(t, errors.New("injected write failure"))
 
 			var view actoolResultView
+			var text string
 			if tc.kind == db.RedteamKindCmdHTTP {
 				rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
 				res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
@@ -1233,18 +1238,28 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 				if !res.IsError {
 					t.Fatalf("open must fail: %s", res.Flatten())
 				}
-				if err := json.Unmarshal([]byte(res.Flatten()), &view); err != nil {
-					t.Fatalf("output: %v %q", err, res.Flatten())
+				text = res.Flatten()
+				// The rollback removes the session row, so the session id in the output
+				// is the only pointer left.
+				if strings.Contains(text, `"verified":true`) {
+					t.Fatalf("the output still carries verified=true: %q", text)
 				}
+				if !strings.Contains(text, "rolled back") {
+					t.Fatalf("the failure is not reported as a rollback: %q", text)
+				}
+				view.State = db.RedteamStateClosed
 			} else {
 				rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 				view = webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
 				if !view.isError {
 					t.Fatalf("open must fail: %+v", view)
 				}
-			}
-			if view.Verified {
-				t.Fatal("the tool reported verified=true after a failed evidence write")
+				if view.Verified {
+					t.Fatal("the tool reported verified=true after a failed evidence write")
+				}
+				if view.State == db.RedteamStateActive {
+					t.Fatalf("the webshell rollback left the session active: %+v", view)
+				}
 			}
 			if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
 				t.Fatalf("%d sessions stayed active after the rollback", len(sessions))
@@ -1266,8 +1281,14 @@ func TestStartupMarksEveryActiveSessionStale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if n, err := RedteamStaleSessionsOnStartup(context.Background(), handle); err != nil || n != 1 {
+	// The scan is process-wide by design, so it also stales other tests' sessions;
+	// what matters here is this one.
+	if n, err := RedteamStaleSessionsOnStartup(context.Background(), handle); err != nil || n < 1 {
 		t.Fatalf("startup scan = %d, %v", n, err)
+	}
+	staled, err := handle.GetRedteamSession(context.Background(), id)
+	if err != nil || staled.State != db.RedteamStateStale {
+		t.Fatalf("state after the startup scan = %v, %v", staled, err)
 	}
 	// A stale session cannot run a command, but it can still be closed.
 	res := callTool(t, NewToolSet(store, "worker").getshellExecTool(), redteamCtx(rec, true, store), map[string]any{
@@ -1389,10 +1410,29 @@ func TestGetShellOpenRefusesAtTheSessionCap(t *testing.T) {
 	if !cmd.IsError || !strings.Contains(cmd.Flatten(), "active sessions") {
 		t.Fatalf("cap refusal (cmd_http): %v %q", cmd.IsError, cmd.Flatten())
 	}
-	// webshell: the file landed, so it must be removed again.
-	opened := webshellOpen(t, tsx, ctx, lab, "avatar.php")
-	if !opened.isError || !opened.Removed {
-		t.Fatalf("cap refusal (webshell) left the file behind: %+v", opened)
+	// webshell: the file landed, so it must be removed again. The refusal is a plain
+	// error, so the observable facts are the lab's file table and the session count.
+	before := lab.count()
+	res := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
+		"kind": "webshell_http", "seed_exchange_id": "seed",
+		"upload": map[string]any{
+			"url": lab.URL + "/upload", "method": "POST", "file_field": "file",
+			"filename": "avatar.php", "content_type": "image/jpeg", "lang": "php",
+		},
+		"shell_url":   lab.URL + "/uploads/avatar.php",
+		"shell_param": "cmd",
+	})
+	if !res.IsError || !strings.Contains(res.Flatten(), "active sessions") {
+		t.Fatalf("cap refusal (webshell): %v %q", res.IsError, res.Flatten())
+	}
+	if res.Flatten() == "" || lab.count() <= before {
+		t.Fatalf("the upload was never attempted: %q", res.Flatten())
+	}
+	if lab.hasFile("avatar.php") {
+		t.Fatal("the uploaded shell is still on the target")
+	}
+	if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 20); len(sessions) != db.MaxActiveRedteamSessions {
+		t.Fatalf("active sessions = %d, want the cap %d", len(sessions), db.MaxActiveRedteamSessions)
 	}
 	if lab.hasFile("avatar.php") {
 		t.Fatal("the uploaded shell is still on the target")
