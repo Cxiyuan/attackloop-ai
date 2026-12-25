@@ -935,3 +935,59 @@ func TestRedteamSettleTaskIgnoresTheSwitch(t *testing.T) {
 		t.Fatal("the switch-off settlement left the shell on the target")
 	}
 }
+
+// Precondition (a) of the accepted cleanup boundary: with no task evidence store
+// at all, a webshell session must end cleanup_failed with cleaned=false and a
+// residue note. It must never be recorded closed or cleaned.
+func TestRedteamSettleTaskWithoutEvidenceStoreRecordsResidue(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	file := dbSession(store, taskID, db.RedteamKindWebshellHTTP, db.RedteamStateActive)
+	id, err := handle.CreateRedteamSession(context.Background(), file)
+	if err != nil {
+		t.Fatalf("create webshell session: %v", err)
+	}
+
+	// No recorder: the cleanup request cannot even read the session authentication.
+	closed, failed, note := RedteamSettleTask(redteamCtx(nil, true, store), handle, nil, taskID, 5*time.Second)
+	if closed != 0 || failed != 1 {
+		t.Fatalf("settle without a store = closed %d failed %d (%s)", closed, failed, note)
+	}
+	if !strings.Contains(note, "getshell residue") ||
+		!strings.Contains(note, "no task evidence store is available") {
+		t.Fatalf("residue note = %q", note)
+	}
+	sess, err := handle.GetRedteamSession(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.State != db.RedteamStateCleanupFailed {
+		t.Fatalf("state = %q, want cleanup_failed", sess.State)
+	}
+	var cleanup struct {
+		Cleaned bool   `json:"cleaned"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(defaultJSONObject(sess.Cleanup), &cleanup); err != nil {
+		t.Fatalf("cleanup payload: %v", err)
+	}
+	if cleanup.Cleaned {
+		t.Fatal("a session with no evidence store reported cleaned=true")
+	}
+	if !strings.Contains(cleanup.Reason, "no task evidence store is available") {
+		t.Fatalf("cleanup reason = %q", cleanup.Reason)
+	}
+	// The same shape with the recorder present but an unusable authentication must
+	// still land on cleanup_failed, never on closed.
+	rec := newRedteamMemoryRecorder()
+	noAuth := dbSession(store, taskID, db.RedteamKindWebshellHTTP, db.RedteamStateActive)
+	noAuth.AuthExchangeID = ""
+	if _, err := handle.CreateRedteamSession(context.Background(), noAuth); err != nil {
+		t.Fatalf("create second session: %v", err)
+	}
+	closed, failed, _ = RedteamSettleTask(redteamCtx(rec, true, store), handle, rec, taskID, 5*time.Second)
+	if closed != 0 || failed != 1 {
+		t.Fatalf("settle with an unusable auth = closed %d failed %d", closed, failed)
+	}
+}
