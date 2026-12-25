@@ -85,6 +85,16 @@ jobs:
         # server and serialize on an advisory lock.
         run: go test -p 1 ./...
 
+      - name: red-team tests (verbose)
+        # The same tests the packages above just ran, verbose so an acceptance
+        # review can see each one execute instead of inferring it from a package
+        # PASS.
+        run: |
+          go test -count=1 -v ./wire -run 'TestWAF|TestApplyWAF|TestClassifyWAF|TestRecommended'
+          go test -count=1 -v ./agent -run 'TestRedteam|TestWAF|TestGetShell|TestShellNewline|TestStartup|TestResume|TestCommandMarker|TestMarkerTokens|TestFoothold|TestApplyWAF'
+          go test -count=1 -v ./db -run 'TestCreateRedteamSessionCappedIsAtomic|TestReserveRedteamExecIsAtomic'
+          go test -count=1 -v ./server -run 'TestDeleteTaskSettlesRedteamSessions|TestArchiveTaskSettlesRedteamSessions|TestSwitchOffSettlesEveryActiveSession|TestRedteam' 
+
   web:
     name: web (typecheck, lint, unit, build)
     runs-on: ubuntu-24.04
