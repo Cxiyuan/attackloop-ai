@@ -144,10 +144,10 @@ ensure_docker(){
   esac
 }
 
-# install_docker_linux uses get.docker.com only on the distros it supports. That
-# script keys its repo URL off /etc/os-release ID + codename, so on derivatives
-# such as Kali it writes a repo for a nonexistent release (debian kali-rolling)
-# and leaves apt broken. Other apt-based distros get the distro's own packages.
+# install_docker_linux installs from the distribution's apt repositories only.
+# The security baseline forbids curl|sh and other remote script execution, so
+# get.docker.com is never used. Non-apt distributions must install Docker Engine
+# and Compose v2 themselves.
 install_docker_linux(){
   local id="" id_like=""
   if [ -r /etc/os-release ]; then
@@ -155,13 +155,13 @@ install_docker_linux(){
     id_like="$(. /etc/os-release && echo "${ID_LIKE:-}")"
   fi
   case "$id" in
-    ubuntu|debian|raspbian|centos|fedora|rhel|sles)
-      curl -fsSL https://get.docker.com | sh
-      return ;;
+    ubuntu|debian|raspbian) ;;
+    centos|fedora|rhel|sles)
+      die "automatic Docker installation is disabled by the security baseline (no curl|sh). Install Docker Engine and the Compose v2 plugin from your distribution or the official packages, then re-run install.sh" ;;
   esac
   command -v apt-get >/dev/null 2>&1 \
     || die "automatic Docker install is not supported on '${id:-unknown}'; please install docker + the compose plugin yourself and retry"
-  info "'${id:-unknown}' (like: ${id_like:-n/a}) is not supported by get.docker.com; installing from the distro's apt repos"
+  info "installing Docker from the distro's apt repositories for '${id:-unknown}' (like: ${id_like:-n/a}); security baseline: no curl|sh"
   # Drop a broken repo left by an earlier get.docker.com run (it fails every apt update).
   # Match the URI and the distro id anywhere in the file: in a one-line .list entry
   # they share a line, but in a deb822 .sources file the URIs and Suites fields are
@@ -452,7 +452,7 @@ JSON
   # embedding the frontend requires node to produce the static assets
   if command -v npm >/dev/null 2>&1; then
     info "building frontend static assets..."
-    ( cd web && npm ci --ignore-scripts && npm run build:static )
+    ( cd web && npm ci --ignore-scripts && NEXT_TELEMETRY_DISABLED=1 npm run build:static )
     rm -rf server/webui/dist && mkdir -p server/webui && cp -r web/out server/webui/dist
     info "compiling embedded single binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "${LDFLAGS}" -o artex ./cmd/artex

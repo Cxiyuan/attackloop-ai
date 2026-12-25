@@ -153,7 +153,7 @@ func TestExportScopeScriptLeavesListsOnFailure(t *testing.T) {
 		{"domain with dnsmasq syntax", "domain evil.test/artex_allow\n# end domains=1 cidrs=0\n", 0, "malformed domain entry"},
 		{"cidr that is not IPv4", "cidr 2001:db8::/32\n# end domains=0 cidrs=1\n", 0, "malformed cidr entry"},
 		{"unknown line", "allow everything\n# end domains=0 cidrs=0\n", 0, "unexpected line"},
-		{"empty export", "# artex egress-guard scope export v1\n# tasks: \n# end domains=0 cidrs=0\n", 0, "fall back to monitor"},
+		{"empty export", "# artex egress-guard scope export v1\n# tasks: \n# end domains=0 cidrs=0\n", 0, "empty scope is intended"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

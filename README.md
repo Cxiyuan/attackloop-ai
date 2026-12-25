@@ -1250,7 +1250,8 @@ backup and key rotation see [docs/OPS.md](docs/OPS.md).
 ## Security
 
 Please report vulnerabilities privately through the channel described in
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](SECURITY.md). Development, build and release rules are in
+[SECURITY_BASELINE.md](SECURITY_BASELINE.md).
 
 Operational security properties:
 

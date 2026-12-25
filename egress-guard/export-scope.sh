@@ -9,9 +9,9 @@
 #
 #   --lists DIR     directory holding the scope lists (default: lists/ next to this script)
 #   --tasks IDS     comma-separated task ids (default: every task that is not finished)
-#   --allow-empty   write the lists even when the export has no entry. Only safe with
-#                   EGRESS_MODE=enforce set explicitly: with EGRESS_MODE unset, empty
-#                   scope lists make egress-guard fall back to monitor and block nothing.
+#   --allow-empty   write the lists even when the export has no entry. Under
+#                   EGRESS_MODE=enforce, empty lists block all non-DNS egress; use
+#                   only when that is intended.
 #   COMMAND         how to run the artex binary
 #                   (default: docker compose exec -T artex /app/artex)
 #
@@ -108,7 +108,7 @@ done < "$RAW"
   || die "export output is truncated or inconsistent (read domains=$domains cidrs=$cidrs, trailer: ${trailer:-missing})"
 
 if [ $((domains + cidrs)) -eq 0 ] && [ "$ALLOW_EMPTY" -ne 1 ]; then
-  die "the export has no entry. With EGRESS_MODE unset, empty scope lists make egress-guard fall back to monitor (no blocking). Set EGRESS_MODE=enforce in .env and re-run with --allow-empty to write empty lists"
+  die "the export has no entry. Re-run with --allow-empty only if an empty scope is intended: under EGRESS_MODE=enforce, empty lists block all non-DNS egress"
 fi
 
 mv -f "$NEW_DOMAINS" "$LISTS/scope-domains.txt" \

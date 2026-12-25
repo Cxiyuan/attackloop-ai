@@ -134,7 +134,7 @@ else
   if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
     (cd web && npm ci --ignore-scripts)
   fi
-  (cd web && npm run build:static)
+  (cd web && NEXT_TELEMETRY_DISABLED=1 npm run build:static)
   info "Syncing frontend assets to server/webui/dist"
   mkdir -p server/webui/dist
   rsync -a --delete web/out/ server/webui/dist/

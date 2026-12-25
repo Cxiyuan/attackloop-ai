@@ -135,7 +135,7 @@ services:
       ARTEX_FAILLOOP_REPEAT: ${ARTEX_FAILLOOP_REPEAT:-}
       ARTEX_BASH_PREEMPT_REPEAT: ${ARTEX_BASH_PREEMPT_REPEAT:-}
       # DNS-enrichment resolvers (empty = /etc/resolv.conf, off = disabled),
-      # per-call context-size telemetry (empty = on; 0/false/off/no disables),
+      # per-call context-size telemetry (off by default; 1/true/on/yes enables),
       # paused-sandbox idle grace (empty = 30m) and RSI lessons mode
       # (empty/off default; shadow|inject). See .env.example.
       ARTEX_DNS_RESOLVERS: ${ARTEX_DNS_RESOLVERS:-}

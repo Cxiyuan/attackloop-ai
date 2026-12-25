@@ -1219,7 +1219,8 @@ backup dan rotasi key lihat [docs/OPS.md](docs/OPS.md).
 ## Keamanan
 
 Silakan laporkan kerentanan secara privat melalui kanal yang dijelaskan di
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](SECURITY.md). Aturan pengembangan, build dan rilis ada di
+[SECURITY_BASELINE.md](SECURITY_BASELINE.md).
 
 Properti keamanan operasional:
 

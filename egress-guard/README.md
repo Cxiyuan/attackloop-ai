@@ -22,17 +22,17 @@ edits the host firewall, so read this before enabling it.
 ## Modes (`EGRESS_MODE` in `.env`)
 | Mode | Effect |
 |---|---|
-| `enforce` (**default when scope lists exist**) | the allowlist actively blocks outbound traffic outside `scope-domains.txt` / `scope-cidrs.txt` / `base-domains.txt` |
-| `monitor` (fallback only when scope lists are empty) | **observe only** — logs a loud warning and blocks nothing |
-| `off` | no firewall rules; DNS redirect only (logs a loud warning) |
+| `enforce` (**required outside calibration**) | the allowlist actively blocks outbound traffic outside `scope-domains.txt` / `scope-cidrs.txt` / `base-domains.txt` |
+| `monitor` (explicit calibration only) | **observe only** — logs a loud warning and blocks nothing |
+| `off` (explicit) | no firewall rules; DNS redirect only (logs a loud warning) |
 
-**`EGRESS_MODE=enforce` is the default whenever `lists/scope-domains.txt` or
-`lists/scope-cidrs.txt` has at least one entry.** Leave `EGRESS_MODE` unset (or
-set `EGRESS_MODE=enforce` explicitly) once your scope lists are populated; only
-set `EGRESS_MODE=monitor` temporarily when calibrating. In `enforce`,
+**`EGRESS_MODE` has no default.** Leaving it unset makes the guard exit instead
+of guessing; set `EGRESS_MODE=enforce` in `.env` for blocking. `monitor` and
+`off` are explicit calibration choices and log a loud warning. In `enforce`,
 setup is **fail-closed**: a blanket deny is installed before the allowlist is
 built, so if setup fails the ARTEX container loses outbound connectivity (except
-DNS) until the guard restarts cleanly.
+DNS) until the guard restarts cleanly. With `enforce` and empty scope lists, all
+non-DNS egress is blocked until entries are added.
 
 ## Operation
 - New engagement: edit `lists/scope-domains.txt` and `lists/scope-cidrs.txt` (or
@@ -67,9 +67,8 @@ docker compose -f docker-compose.yml -f docker-compose.egress.yml restart egress
   (database read, every entry parsed, output complete); an export that fails or
   is malformed changes neither file. Each file is then replaced by rename, one
   after the other. An export with no entry is refused unless
-  `--allow-empty` is given: with `EGRESS_MODE` unset, empty scope lists make the
-  guard fall back to `monitor`. Set `EGRESS_MODE=enforce` explicitly when the
-  lists are generated.
+  `--allow-empty` is given. With `EGRESS_MODE=enforce`, empty lists block all
+  non-DNS egress; write them only when that is intended.
 - **Not live.** The guard reads the lists at startup. Re-run the export and
   restart the guard after approving or revoking scope, and when a task starts or
   finishes; the restart also flushes the IPs allowed for a revoked domain.

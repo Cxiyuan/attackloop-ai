@@ -2,6 +2,9 @@
 
 [English](SECURITY.md) · [日本語](SECURITY.ja.md) · [Русский](SECURITY.ru.md)
 
+> **Development and build rules.** The release-blocking security baseline for this
+> repository is [SECURITY_BASELINE.md](SECURITY_BASELINE.md). It applies to every change.
+
 ## Supported Versions
 
 ARTEX is an autonomous penetration-testing tool. Security fixes are provided only for the latest official release line. The `main` branch is not considered a stable release and may change at any time.

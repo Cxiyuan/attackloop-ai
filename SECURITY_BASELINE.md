@@ -1,0 +1,124 @@
+# 安全硬约束（项目基线）
+
+> 生效日期：2026-12-25。适用范围：本仓库的全部代码、构建、发布与运维。
+>
+> **本文件是发布阻断条件，不是建议。** 违反任一条的变更不得合并、不得发布。唯一合法的例外是操作者在 issue、PR 或安全事件单中给出的书面批准，并写明范围与到期时间。
+
+## 0. 当前落实状态
+
+已落实：
+
+- 已移除上游 GitHub 仓库元数据、远程与历史；当前仓库没有 remote，代码基线为自有提交。
+- 更新检查默认关闭，且必须显式设置 `ARTEX_UPDATE_CHECK_URL`；不再访问硬编码的 GitHub API。
+- OpenTelemetry 默认关闭（只有配置 OTLP endpoint 才导出）；GenAI 内容采集默认 `NO_CONTENT`。
+- Next.js 构建设置 `NEXT_TELEMETRY_DISABLED=1`（Dockerfile 与本地 build/install/update 脚本）。
+- 上下文统计默认关闭，必须显式 `ARTEX_CONTEXT_TELEMETRY=1`（或 `true/on/yes`）。
+- `egress-guard` 必须显式设置 `EGRESS_MODE`；未设置即启动失败，空 scope 不再回退 `monitor`。
+- `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
+- runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
+
+尚未关闭的发布阻断项（截至本提交）：
+
+- `Dockerfile` 运行期的 pip 包（`requests`、`beautifulsoup4` 等）只固定版本，没有 `--require-hashes` 锁文件。
+- 全局 npm 安装的 Playwright 组件只固定版本，缺少完整性哈希或锁文件。
+- apt 软件包未按版本固定，只依赖发行版仓库的快照。
+- `traffic_capture` 默认仍为 `true`。需要改为显式开启，或在首次运行加入明确的操作员确认；这会改变产品行为和测试预期，需单独变更并跑全量测试。
+- 发布流水线（SBOM、SHA256、provenance/签名、可复现构建、上游差异审查）尚未重建。
+- 本基线尚未接入 CI 自动门禁。
+- Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
+
+## 1. 供应链与依赖
+
+禁止：
+
+- `curl | sh`、`wget | sh`、`bash <(curl ...)` 以及任何把远程内容直接交给解释器执行的写法。
+- 构建期动态解析 pip/npm/bbot 等依赖（例如不锁版本的 `pip install`、`npm install`、`npx` 拉取、运行时下载并安装）。
+- 未固定版本、未带完整性哈希、未提交锁文件的依赖进入构建。
+- 无法证明来源、commit、diff 和维护者的新增或升级依赖。
+
+必须：
+
+- 依赖同时固定版本、完整性哈希和锁文件；Go 使用 `go.mod`/`go.sum`，npm 使用 `package-lock.json` 且只用 `npm ci`，Python 使用 `--require-hashes` 锁文件。
+- 构建默认断网，或只访问白名单内部镜像；需要联网的步骤必须在构建记录中单独说明。
+- 新增/升级依赖的 PR 必须附来源、固定版本、上游 commit、diff 摘要、维护者信息与审计结论。
+- 容器基础镜像必须按 `@sha256:` digest 固定；不得使用浮动 tag。
+- 不能证明完整性的依赖不得进入构建；发现后按发布阻断处理。
+
+## 2. 遥测、分析与数据外泄
+
+禁止：
+
+- 任何未明确配置的遥测、分析 SDK、更新检查、匿名上报或远程日志。
+- 把提示词、模型回复、目标地址、Cookie、令牌、凭据或任务证据发送给第三方。
+- 在操作员不知情的情况下采集内容。
+
+必须：
+
+- Next.js 本地构建设置 `NEXT_TELEMETRY_DISABLED=1`。
+- OpenTelemetry 默认关闭；只有显式配置 OTLP endpoint 才导出。GenAI 内容采集必须显式 opt-in，默认 `NO_CONTENT`。
+- 更新检查只在同时设置 `ARTEX_UPDATE_CHECK=1` 与 `ARTEX_UPDATE_CHECK_URL` 时运行；Web 更新横幅只在构建时设置 `NEXT_PUBLIC_RELEASES_URL` 后显示链接。
+- 所有外发数据必须在配置与文档中写明目的地、字段和关闭方法；没有例外。
+
+## 3. 隐藏接口、凭据与远程控制
+
+禁止：
+
+- 隐藏 API、未文档化的后门路由、硬编码凭据/令牌、作者专属远程控制通道。
+- 认证异常时放行（fail-open）、空 runner token 启动、默认监听非 loopback。
+- 绕过人工审批、目标门禁或 scope 检查的代码路径。
+
+必须：
+
+- 认证与授权异常一律 fail-closed。
+- `ARTEX_RUNNER_TOKEN` 为空时 runner 拒绝启动。
+- 面板默认只绑定 loopback；需要对外时必须显式修改并保留 setup token 保护。
+- Docker socket 与 runner 视为高权限边界：只挂载必要 socket，限制可访问容器与网络，禁止把 socket 暴露给任务容器。
+- 任何隐藏接口或凭据一旦发现，按安全事件处理并阻止合并。
+
+## 4. 出站流量、流量录制与上下文统计
+
+禁止：
+
+- 未显式设置 `EGRESS_MODE` 就启动 egress-guard。
+- scope 为空时静默回退 `EGRESS_MODE=monitor`。
+- 在操作员不知情的情况下开启本地流量录制或上下文统计。
+
+必须：
+
+- 出站流量必须显式 `EGRESS_MODE=enforce`；`monitor`/`off` 只能作为操作者明确选择的校准模式，并输出醒目警告。
+- `EGRESS_MODE=enforce` 且 scope 为空时必须 fail-closed（阻断全部非 DNS 出站），不得自动降级。
+- 本地流量录制与上下文统计必须明确告知操作员并由操作员开启；默认关闭或首次运行必须确认。
+- 任何录制数据只保存在本地授权存储中，不得外传。
+
+## 5. 发布门禁
+
+每次发布必须全部满足，缺一不可：
+
+- 依赖锁定与哈希：`go.sum`、`package-lock.json`、Python `--require-hashes` 锁文件齐全且校验通过；禁止 `go get`、`npm install`、无哈希 pip 安装进入构建。
+- SBOM：生成 CycloneDX（或同等）SBOM 并随发布物归档。
+- 完整性：发布物附 `SHA256SUMS`，并校验通过。
+- 来源证明：构建 provenance 或签名（Sigstore/cosign、minisign 等）可验证。
+- 可复现构建：在干净环境用相同输入构建两次，产物哈希一致；无法复现的差异必须记录原因并经操作者批准。
+- 上游差异审查：对照固定上游 commit 审查全部差异，确认没有隐藏回传、后门、凭据或审批绕过。
+- 无法证明来源或完整性的依赖不得进入构建。
+
+详细清单见 [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md)。
+
+## 6. 数据、证据与安全事件
+
+禁止：
+
+- 提交真实目标、真实凭据、Cookie、模型会话、客户数据或未脱敏的测试证据。
+- 提交 `.env`、私钥、生产配置或任何可直接使用的访问令牌。
+
+必须：
+
+- 测试数据一律使用保留域名（`example.com`、`example.org`）、合成凭据和脱敏证据。
+- 发现向第三方回传数据、未经人工确认的执行路径或绕过审批的代码，立即阻止合并，按安全事件处理：隔离分支、保留证据、通知操作者、审计影响范围。
+- 安全事件处理期间不得继续发布，直到根因修复并完成回归验证。
+
+## 变更控制
+
+- 所有涉及依赖、构建、遥测、认证、出站流量、发布流程的变更，必须在 PR 描述中逐条对照本基线。
+- 基线本身只能由操作者批准后修改；降低约束的 PR 默认拒绝。
+- 本文件与 `CLAUDE.md` 冲突时，以本文件为准。

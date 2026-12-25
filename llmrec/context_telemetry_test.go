@@ -233,10 +233,16 @@ func TestContextTelemetryFlagOffAndOnPostgres(t *testing.T) {
 	wantMetrics := MeasureContext(req)
 	wantUsage := llm.Usage{InputTokens: 1200, OutputTokens: 150, CacheReadTokens: 800, CacheWriteTokens: 100}
 
-	// 0. Default is ON: unset means enabled, only an explicit falsy value disables.
+	// 0. Default is OFF: unset means disabled, and only explicit truthy values enable.
 	t.Setenv(ContextTelemetryEnv, "")
-	if !ContextTelemetryEnabled() {
-		t.Fatal("expected telemetry enabled by default when env unset")
+	if ContextTelemetryEnabled() {
+		t.Fatal("expected telemetry disabled by default when env unset")
+	}
+	for _, value := range []string{"1", "true", "on", "yes"} {
+		t.Setenv(ContextTelemetryEnv, value)
+		if !ContextTelemetryEnabled() {
+			t.Fatalf("expected telemetry enabled when ARTEX_CONTEXT_TELEMETRY=%s", value)
+		}
 	}
 	t.Setenv(ContextTelemetryEnv, "off")
 	if ContextTelemetryEnabled() {

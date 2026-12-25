@@ -115,7 +115,7 @@ if ! tail -n 3 "$DIR/selftest.sh" | grep -qE 'fail.*-eq 0|exit'; then
 fi
 echo "PASS: selftest.sh exits non-zero on failure"
 
-# Test 4: unset EGRESS_MODE defaults to enforce when scope lists have entries
+# Test 4: unset EGRESS_MODE aborts instead of choosing a mode
 echo "example.com" > "$TMP/lists/scope-domains.txt"
 : > "$IP6_STATE"
 set +e
@@ -124,26 +124,67 @@ PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/i
   EGRESS_MODE="" ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   ARTEX_SUBNET6=fd00:artex::/64 \
   bash "$TMP/entrypoint_test.sh" >"$TMP/t4.log" 2>&1
+rc=$?
 set -e
-if ! grep -q "defaulting to EGRESS_MODE=enforce" "$TMP/t4.log"; then
-  echo "FAIL: expected auto-enforce when scope-domains.txt is populated"
+if [ "$rc" -eq 0 ]; then
+  echo "FAIL: entrypoint started with EGRESS_MODE unset"
   cat "$TMP/t4.log"
   exit 1
 fi
-echo "PASS: unset EGRESS_MODE defaults to enforce when scope lists exist"
+if ! grep -q "EGRESS_MODE is unset" "$TMP/t4.log"; then
+  echo "FAIL: missing the unset-mode error"
+  cat "$TMP/t4.log"
+  exit 1
+fi
+if grep -q "defaulting to EGRESS_MODE" "$TMP/t4.log"; then
+  echo "FAIL: entrypoint still chooses an implicit mode"
+  cat "$TMP/t4.log"
+  exit 1
+fi
+echo "PASS: unset EGRESS_MODE aborts instead of guessing"
 
-# Test 5: unset EGRESS_MODE falls back to monitor with loud warning when scope lists are empty
+# Test 5: explicit monitor is allowed but warns loudly
 : > "$TMP/lists/scope-domains.txt"
 : > "$TMP/lists/scope-cidrs.txt"
 set +e
 PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/ip6tables" \
   DNSMASQ_STARTED_FILE="$TMP/started5" \
-  EGRESS_MODE="" ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
+  EGRESS_MODE=monitor ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   bash "$TMP/entrypoint_test.sh" >"$TMP/t5.log" 2>&1
 set -e
+# The dnsmasq shim exits immediately, so the final rc is not meaningful here;
+# the mode must be accepted and the monitor rules applied.
 if ! grep -q "WARNING: EGRESS_MODE=monitor" "$TMP/t5.log"; then
-  echo "FAIL: expected loud warning when EGRESS_MODE falls back to monitor"
+  echo "FAIL: expected loud warning for explicit monitor"
   cat "$TMP/t5.log"
   exit 1
 fi
-echo "PASS: empty scope lists fall back to monitor with loud warning"
+if ! grep -q "firewall rules applied (mode=monitor" "$TMP/t5.log"; then
+  echo "FAIL: explicit monitor did not apply monitor rules"
+  cat "$TMP/t5.log"
+  exit 1
+fi
+echo "PASS: explicit monitor applies monitor rules with a loud warning"
+
+# Test 6: enforce with empty scope starts fail-closed and says so
+: > "$TMP/lists/scope-domains.txt"
+: > "$TMP/lists/scope-cidrs.txt"
+set +e
+PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/ip6tables" \
+  DNSMASQ_STARTED_FILE="$TMP/started6" \
+  EGRESS_MODE=enforce ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
+  bash "$TMP/entrypoint_test.sh" >"$TMP/t6.log" 2>&1
+set -e
+# The dnsmasq shim exits immediately, so the final rc is not meaningful here;
+# the mode must be accepted, enforce rules applied and the empty scope warned.
+if ! grep -q "firewall rules applied (mode=enforce" "$TMP/t6.log"; then
+  echo "FAIL: enforce with empty scope did not apply enforce rules"
+  cat "$TMP/t6.log"
+  exit 1
+fi
+if ! grep -q "empty scope lists" "$TMP/t6.log"; then
+  echo "FAIL: missing the empty-scope fail-closed warning"
+  cat "$TMP/t6.log"
+  exit 1
+fi
+echo "PASS: enforce with empty scope applies fail-closed rules and warns"
