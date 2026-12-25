@@ -647,7 +647,7 @@ func TestWAFBypassReusesTheConfirmedTransform(t *testing.T) {
 // per-request timeout is 15s, so 24 variants alone would allow six minutes.
 func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 	srv := newWAFLabServer(t, "UNION SELECT")
-	srv.delay = 120 * time.Millisecond
+	srv.delay = 150 * time.Millisecond
 	store := guardTaskStore(t)
 	rec := newRedteamMemoryRecorder()
 	rec.seed("benign", "GET", srv.URL+"/search?q=hello", nil, nil, 200, nil, "ok")
@@ -655,15 +655,18 @@ func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 		"Request blocked by the web application firewall")
 
 	before := wafBypassTimeout
-	wafBypassTimeout = 250 * time.Millisecond
+	wafBypassTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { wafBypassTimeout = before })
 
 	start := time.Now()
+	// Several tampers, so the loop re-checks the deadline after the first one and
+	// the stop reason is deterministic; the bound on the elapsed time is what the
+	// budget really promises.
 	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"benign_exchange_id":  "benign",
 		"mode":                "payload",
-		"tampers":             []string{"sqli_comment_split"},
+		"tampers":             []string{"sqli_comment_split", "sqli_keyword_case", "sqli_space_tab"},
 		"verify":              map[string]any{"type": "sqli_boolean", "param": "q", "in": "query"},
 	})
 	elapsed := time.Since(start)
@@ -678,8 +681,12 @@ func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
 		t.Fatalf("output: %v %q", err, res.Flatten())
 	}
+	// The promise is a bound on the wall clock, not an exact cut-off instant.
 	if elapsed > 3*time.Second {
 		t.Fatalf("the call took %v, the budget was %v", elapsed, wafBypassTimeout)
+	}
+	if elapsed < wafBypassTimeout/2 {
+		t.Fatalf("the call finished in %v, so it never reached the budget", elapsed)
 	}
 	if out.SemanticVerified {
 		t.Fatalf("a budget-cut run claimed a verdict: %+v", out)
