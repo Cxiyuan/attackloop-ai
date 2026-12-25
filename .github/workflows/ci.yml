@@ -29,6 +29,10 @@ env:
   ARTEX_PG_DSN: "postgresql://postgres:postgres@127.0.0.1:5432/artex?sslmode=disable"
   # Tests must not reach the network through a proxy that is not configured.
   ARTEX_UPDATE_CHECK: "0"
+  # docker-compose.egress.yml requires this explicitly (`:?` in the overlay, by
+  # design: there is no default egress mode). sandbox's compose-render test
+  # renders that overlay, so the job supplies the documented enforce value.
+  EGRESS_MODE: "enforce"
 
 jobs:
   go:

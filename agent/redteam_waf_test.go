@@ -105,11 +105,22 @@ func headStatus(head []byte) int {
 	return status
 }
 
+// redteamTaskID is the task attribution of a test store. It is derived from the
+// exploration so two tests never share a task_id: sessions are keyed by it and a
+// shared value would leak active sessions from one test into another.
+func redteamTaskID(store *db.ExplorationStore) string { return strconv.FormatInt(store.ID(), 10) }
+
 // redteamCtx builds a scoped worker run with the red-team runtime attached.
-func redteamCtx(rec *redteamMemoryRecorder, on bool) context.Context {
-	ctx := wireTestContext("9001", []string{"127.0.0.1/32"}, nil)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: 7, ExplorationID: 1, IntentID: 11})
-	return WithRedteamRuntime(ctx, fakeRedteamRuntime{on: on, rec: rec})
+func redteamCtx(rec *redteamMemoryRecorder, on bool, store *db.ExplorationStore) context.Context {
+	ctx := wireTestContext(redteamTaskID(store), []string{"127.0.0.1/32"}, nil)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: 7, ExplorationID: store.ID(), IntentID: 11})
+	// A typed-nil recorder would be a non-nil interface, which is exactly what the
+	// gate (correctly) treats as "configured". Pass a real nil interface instead.
+	var runtime WireRecorder
+	if rec != nil {
+		runtime = rec
+	}
+	return WithRedteamRuntime(ctx, fakeRedteamRuntime{on: on, rec: runtime})
 }
 
 func callTool(t *testing.T, tool actool.CoreTool, ctx context.Context, input map[string]any) actool.Result {
@@ -135,7 +146,7 @@ func TestWAFProfileRecordsStatus403(t *testing.T) {
 		[]traffic.HARHeader{{Name: "Content-Type", Value: "text/html"}}, "Request blocked by the web application firewall")
 
 	tsx := NewToolSet(store, "worker")
-	res := callTool(t, tsx.wafProfileTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, tsx.wafProfileTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"benign_exchange_id":  "benign",
 	})
@@ -178,11 +189,11 @@ func TestWAFProfileRefusesWithoutSwitchAndWithoutRecorder(t *testing.T) {
 	rec.seed("blocked", "GET", "http://127.0.0.1:9999/x", nil, nil, 403, nil, "Forbidden")
 	in := map[string]any{"blocked_exchange_id": "blocked"}
 
-	off := callTool(t, NewToolSet(store, "worker").wafProfileTool(), redteamCtx(rec, false), in)
+	off := callTool(t, NewToolSet(store, "worker").wafProfileTool(), redteamCtx(rec, false, store), in)
 	if !off.IsError || !strings.Contains(off.Flatten(), "switch is off") {
 		t.Fatalf("switch off: %v %q", off.IsError, off.Flatten())
 	}
-	noRec := callTool(t, NewToolSet(store, "worker").wafProfileTool(), redteamCtx(nil, true), in)
+	noRec := callTool(t, NewToolSet(store, "worker").wafProfileTool(), redteamCtx(nil, true, store), in)
 	if !noRec.IsError || !strings.Contains(noRec.Flatten(), "evidence storage is unavailable") {
 		t.Fatalf("no recorder: %v %q", noRec.IsError, noRec.Flatten())
 	}
@@ -245,7 +256,7 @@ func TestWAFBypassConfirmsSQLiOnlyThroughTheSemanticOracle(t *testing.T) {
 		"Request blocked by the web application firewall")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	res := callTool(t, tsx.wafBypassTool(), ctx, map[string]any{
 		"blocked_exchange_id": "blocked",
 		"benign_exchange_id":  "benign",
@@ -301,7 +312,7 @@ func TestWAFBypassReportsUnverifiedCandidateWithoutOracleProof(t *testing.T) {
 	rec.seed("blocked", "GET", srv.URL+"/search?q=hello", nil, nil, 403, nil, "Forbidden")
 
 	tsx := NewToolSet(store, "worker")
-	res := callTool(t, tsx.wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, tsx.wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"mode":                "payload",
 		"tampers":             []string{"sqli_comment_split"},
@@ -333,7 +344,7 @@ func TestWAFBypassStopsWhenTheBlockNoLongerReproduces(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	rec.seed("blocked", "GET", srv.URL+"/search?q=hello", nil, nil, 403, nil, "Forbidden")
 
-	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"mode":                "protocol",
 	})
@@ -353,7 +364,7 @@ func TestWAFBypassRequiresAnOracleForPayloadMode(t *testing.T) {
 	store := guardTaskStore(t)
 	rec := newRedteamMemoryRecorder()
 	rec.seed("blocked", "GET", "http://127.0.0.1:1/x?q=1", nil, nil, 403, nil, "Forbidden")
-	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"mode":                "payload",
 	})
@@ -369,7 +380,7 @@ func TestWAFBypassRefusesOutOfScopeTarget(t *testing.T) {
 	store := guardTaskStore(t)
 	rec := newRedteamMemoryRecorder()
 	rec.seed("blocked", "GET", "http://10.99.99.99:8080/search?q=1", nil, nil, 403, nil, "Forbidden")
-	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "blocked",
 		"mode":                "protocol",
 	})
@@ -402,7 +413,7 @@ func TestWAFBypassNeverExceedsTheRequestBudget(t *testing.T) {
 			rec.seed("blocked", "GET", srv.URL+"/search?q=1%20UNION%20SELECT", nil, nil, 403, nil,
 				"Request blocked by the web application firewall")
 
-			res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+			res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 				"blocked_exchange_id": "blocked",
 				"benign_exchange_id":  "benign",
 				"mode":                "payload",
@@ -451,7 +462,7 @@ func TestWAFBypassCmdMarkerTemplatePolicy(t *testing.T) {
 		"{{CMD}} {{CMD}}",
 	} {
 		before := srv.count()
-		res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+		res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 			"blocked_exchange_id": "blocked",
 			"mode":                "payload",
 			"tampers":             []string{"cmd_ifs"},
@@ -477,7 +488,7 @@ func TestWAFBypassSendsNothingWithoutARealBlock(t *testing.T) {
 	rec.seed("benign", "GET", srv.URL+"/search?q=hello", nil, nil, 200, nil, "ok")
 	rec.seed("same", "GET", srv.URL+"/search?q=hi", nil, nil, 200, nil, "ok")
 
-	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"blocked_exchange_id": "same",
 		"benign_exchange_id":  "benign",
 		"mode":                "protocol",
@@ -516,7 +527,7 @@ func TestWAFProfileTTLIsEnforced(t *testing.T) {
 		"seed_exchange_id": "blocked", "evidence_ids": []string{"blocked"},
 	}, "confirmed")
 
-	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").wafBypassTool(), redteamCtx(rec, true, store), map[string]any{
 		"profile_id": stale,
 		"mode":       "protocol",
 	})
@@ -527,7 +538,7 @@ func TestWAFProfileTTLIsEnforced(t *testing.T) {
 		t.Fatalf("an expired profile sent %d requests", srv.count())
 	}
 
-	listed := callTool(t, NewToolSet(store, "worker").wafProfileListTool(), redteamCtx(rec, true), map[string]any{})
+	listed := callTool(t, NewToolSet(store, "worker").wafProfileListTool(), redteamCtx(rec, true, store), map[string]any{})
 	if listed.IsError {
 		t.Fatalf("waf_profile_list failed: %s", listed.Flatten())
 	}

@@ -22,7 +22,7 @@ func TestRedteamChainProfileBypassOpenExecClose(t *testing.T) {
 	rec.seed("cmdinj", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 
 	// 1. The profile reads the refusal out of the recorded exchange.
 	profiled := callTool(t, tsx.wafProfileTool(), ctx, map[string]any{
@@ -118,29 +118,29 @@ func TestFootholdGoalRefusalFailsClosed(t *testing.T) {
 	tsx := NewToolSet(store, "worker")
 
 	// Switch off: the old evidence rules stand, so this check abstains.
-	if reason := tsx.footholdGoalRefusal(redteamCtx(nil, false), goal); reason != "" {
+	if reason := tsx.footholdGoalRefusal(redteamCtx(nil, false, store), goal); reason != "" {
 		t.Fatalf("switch off must not refuse: %s", reason)
 	}
 	// Switch on, no recorder: every tool fails closed, and so must the goal.
-	onNoRecorder := redteamCtx(nil, true)
+	onNoRecorder := redteamCtx(nil, true, store)
 	if reason := tsx.footholdGoalRefusal(onNoRecorder, goal); reason == "" ||
 		!strings.Contains(reason, "evidence storage is unavailable") {
 		t.Fatalf("switch on without a recorder: %q", reason)
 	}
 	// Switch on with a recorder but no session: refused for the right reason.
 	rec := newRedteamMemoryRecorder()
-	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true), goal); reason == "" ||
+	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true, store), goal); reason == "" ||
 		!strings.Contains(reason, "no active GetShell session") {
 		t.Fatalf("no session: %q", reason)
 	}
 	// A non-RCE goal is never refused by this check.
 	other := mustNode(t, store, addGuardNode(t, store, db.KindGoal, map[string]any{"text": "Audit the login form"}, "open"))
-	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true), other); reason != "" {
+	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true, store), other); reason != "" {
 		t.Fatalf("unrelated goal refused: %s", reason)
 	}
 	// A goal that asks whether RCE is possible is a question, not a capability.
 	question := mustNode(t, store, addGuardNode(t, store, db.KindGoal, map[string]any{"text": "Determine whether RCE is possible"}, "open"))
-	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true), question); reason != "" {
+	if reason := tsx.footholdGoalRefusal(redteamCtx(rec, true, store), question); reason != "" {
 		t.Fatalf("question goal refused: %s", reason)
 	}
 }

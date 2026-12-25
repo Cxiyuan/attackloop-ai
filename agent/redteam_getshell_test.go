@@ -286,7 +286,7 @@ func TestGetShellCmdHTTPOpenExecClose(t *testing.T) {
 	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	open := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
 		"kind":             "cmd_http",
 		"seed_exchange_id": "seed",
@@ -423,7 +423,7 @@ func TestGetShellMarkerHashBindsTheNonces(t *testing.T) {
 	handle := store.DB()
 
 	open := func() db.RedteamSession {
-		res := callTool(t, tsx.getshellOpenTool(), redteamCtx(rec, true), map[string]any{
+		res := callTool(t, tsx.getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 			"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 			"template": "127.0.0.1; {{CMD}}",
 		})
@@ -460,7 +460,7 @@ func TestGetShellOpenReflectedOnlyOpensNothing(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	rec.seed("seed", "GET", lab.URL+"/echo?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
 
-	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 		"kind":             "cmd_http",
 		"seed_exchange_id": "seed",
 		"param":            "host",
@@ -487,7 +487,7 @@ func TestGetShellRefusesWhenTheSwitchIsOff(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "x")
 
-	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, false), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, false, store), map[string]any{
 		"kind":             "cmd_http",
 		"seed_exchange_id": "seed",
 		"param":            "host",
@@ -518,7 +518,7 @@ func TestGetShellTemplateCommandPolicy(t *testing.T) {
 		{"too long", "127.0.0.1; {{CMD}}" + strings.Repeat(" ", redteamTemplateMaxBytes)},
 	} {
 		before := lab.count()
-		res := callTool(t, tsx.getshellOpenTool(), redteamCtx(rec, true), map[string]any{
+		res := callTool(t, tsx.getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 			"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 			"template": tc.template,
 		})
@@ -540,30 +540,31 @@ func TestGetShellExecRefusalKeepsTheSessionHealthy(t *testing.T) {
 	handle := store.DB()
 	// A session whose URL is outside the run's scope: the send is refused before it
 	// leaves, which must not mark the session stale.
-	sess := dbSession(store, "9001", db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	sess := dbSession(store, redteamTaskID(store), db.RedteamKindCmdHTTP, db.RedteamStateActive)
 	sess.URL = "http://10.99.99.99:8080/x?host=127.0.0.1"
 	sess.Host = "10.99.99.99"
-	if _, err := handle.CreateRedteamSession(context.Background(), sess); err != nil {
+	sessID, err := handle.CreateRedteamSession(context.Background(), sess)
+	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	rec := newRedteamMemoryRecorder()
 	rec.seed("seed", "GET", sess.URL, nil, nil, 200, nil, "x")
-	handle.AppendRedteamSessionEvidence(context.Background(), sess.ID, nil)
+	handle.AppendRedteamSessionEvidence(context.Background(), sessID, nil)
 
-	res := callTool(t, NewToolSet(store, "worker").getshellExecTool(), redteamCtx(rec, true), map[string]any{
-		"session_id": sess.ID, "command": "id",
+	res := callTool(t, NewToolSet(store, "worker").getshellExecTool(), redteamCtx(rec, true, store), map[string]any{
+		"session_id": sessID, "command": "id",
 	})
 	if !res.IsError || !strings.Contains(res.Flatten(), "not_sent") {
 		t.Fatalf("out-of-scope exec: %v %q", res.IsError, res.Flatten())
 	}
-	after, err := handle.GetRedteamSession(context.Background(), sess.ID)
+	after, err := handle.GetRedteamSession(context.Background(), sessID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if after.State != db.RedteamStateActive {
 		t.Fatalf("a refusal that sent nothing marked the session %q", after.State)
 	}
-	if n := countSessionActions(t, handle, sess.ID, db.RedteamActionExec); n != 1 {
+	if n := countSessionActions(t, handle, sessID, db.RedteamActionExec); n != 1 {
 		t.Fatalf("refusal audit rows = %d, want 1", n)
 	}
 }
@@ -576,7 +577,7 @@ func TestGetShellExecHTTPErrorIsNotOutput(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	seedURL := lab.URL + "/ping?host=127.0.0.1"
 	rec.seed("seed", "GET", seedURL, nil, nil, 200, nil, "x")
-	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 		"template": "127.0.0.1; {{CMD}}",
 	})
@@ -594,7 +595,7 @@ func TestGetShellExecHTTPErrorIsNotOutput(t *testing.T) {
 	rec2 := newRedteamMemoryRecorder()
 	rec2.seed("seed", "GET", seedURL, nil, nil, 200, nil, "x")
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec2, true)
+	ctx := redteamCtx(rec2, true, store)
 	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
 		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 		"template": "127.0.0.1; {{CMD}}",
@@ -666,7 +667,7 @@ func TestGetShellWebshellUploadExecAndCleanup(t *testing.T) {
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	opened := webshellOpen(t, tsx, ctx, lab, "avatar.php")
 	if opened.isError || !opened.Verified || opened.SessionID == 0 || opened.Verdict != MarkerConfirmed {
 		t.Fatalf("open = %+v", opened)
@@ -702,7 +703,7 @@ func TestGetShellUploadVerificationFailureRemovesTheFile(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 
-	opened := webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true), lab, "avatar.php")
+	opened := webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
 	if !opened.isError {
 		t.Fatalf("a non-executable upload must not open a session: %+v", opened)
 	}
@@ -726,7 +727,7 @@ func TestGetShellWebshellRefusesAnotherOrigin(t *testing.T) {
 	rec.seed("seed", "POST", labA.URL+"/upload",
 		[]traffic.HARHeader{{Name: "Cookie", Value: "session=SECRET"}}, nil, 200, nil, "uploaded")
 
-	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true), map[string]any{
+	res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 		"kind": "webshell_http", "seed_exchange_id": "seed",
 		"upload": map[string]any{
 			"url": labB.URL + "/upload", "method": "POST", "file_field": "file",
@@ -746,7 +747,7 @@ func TestGetShellWebshellRefusesAnotherOrigin(t *testing.T) {
 	}
 
 	// The same shape on one origin is accepted, and the credential stays inside.
-	ok := webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true), labA, "avatar.php")
+	ok := webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), labA, "avatar.php")
 	if ok.isError || !ok.Verified {
 		t.Fatalf("same-origin open failed: %+v", ok)
 	}
@@ -762,7 +763,7 @@ func TestGetShellCloseRefusesDisabledCleanupForWebshell(t *testing.T) {
 	rec := newRedteamMemoryRecorder()
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	opened := webshellOpen(t, tsx, ctx, lab, "avatar.php")
 	if opened.isError || !opened.Verified {
 		t.Fatalf("open failed: %+v", opened)
@@ -799,7 +800,7 @@ func TestGetShellRowsHoldNoCredentials(t *testing.T) {
 		}, nil, 200, nil, "no injection here")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
 		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 		"template": "127.0.0.1; {{CMD}}",
@@ -838,21 +839,21 @@ func TestRedteamSettleTaskSettlesEverySession(t *testing.T) {
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 
 	// A cmd_http session has no artifact and must end closed.
-	cmd := dbSession(store, "9001", db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	cmd := dbSession(store, redteamTaskID(store), db.RedteamKindCmdHTTP, db.RedteamStateActive)
 	cmdID, err := handle.CreateRedteamSession(context.Background(), cmd)
 	if err != nil {
 		t.Fatalf("create cmd_http session: %v", err)
 	}
 	// A webshell session whose authentication exchange is unknown cannot be
 	// cleaned: it must be recorded as a residue, never as cleaned.
-	file := dbSession(store, "9001", db.RedteamKindWebshellHTTP, db.RedteamStateActive)
+	file := dbSession(store, redteamTaskID(store), db.RedteamKindWebshellHTTP, db.RedteamStateActive)
 	file.AuthExchangeID = ""
 	fileID, err := handle.CreateRedteamSession(context.Background(), file)
 	if err != nil {
 		t.Fatalf("create webshell session: %v", err)
 	}
 
-	closed, failed, note := RedteamSettleTask(redteamCtx(rec, true), handle, rec, "9001", 5*time.Second)
+	closed, failed, note := RedteamSettleTask(redteamCtx(rec, true, store), handle, rec, redteamTaskID(store), 5*time.Second)
 	if closed != 1 || failed != 1 {
 		t.Fatalf("settle = closed %d failed %d (%s)", closed, failed, note)
 	}
@@ -889,7 +890,7 @@ func TestRedteamSettleTaskRemovesTheShell(t *testing.T) {
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 
 	tsx := NewToolSet(store, "worker")
-	ctx := redteamCtx(rec, true)
+	ctx := redteamCtx(rec, true, store)
 	opened := webshellOpen(t, tsx, ctx, lab, "avatar.php")
 	if opened.isError || !opened.Verified {
 		t.Fatalf("open failed: %+v", opened)
@@ -897,7 +898,7 @@ func TestRedteamSettleTaskRemovesTheShell(t *testing.T) {
 	if !lab.hasFile("avatar.php") {
 		t.Fatal("the upload did not land")
 	}
-	closed, failed, note := RedteamSettleTask(ctx, handle, rec, "9001", 5*time.Second)
+	closed, failed, note := RedteamSettleTask(ctx, handle, rec, redteamTaskID(store), 5*time.Second)
 	if closed != 1 || failed != 0 {
 		t.Fatalf("settle = closed %d failed %d (%s)", closed, failed, note)
 	}
@@ -917,16 +918,16 @@ func TestRedteamSettleTaskIgnoresTheSwitch(t *testing.T) {
 	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 
 	tsx := NewToolSet(store, "worker")
-	opened := webshellOpen(t, tsx, redteamCtx(rec, true), lab, "avatar.php")
+	opened := webshellOpen(t, tsx, redteamCtx(rec, true, store), lab, "avatar.php")
 	if opened.isError || !opened.Verified {
 		t.Fatalf("open failed: %+v", opened)
 	}
 	// The switch is off now: the runtime reports disabled and no tool is exposed.
-	offCtx := redteamCtx(rec, false)
+	offCtx := redteamCtx(rec, false, store)
 	if RedteamEnabledFrom(offCtx) {
 		t.Fatal("the test context is not off")
 	}
-	closed, failed, note := RedteamSettleTask(offCtx, handle, rec, "9001", 5*time.Second)
+	closed, failed, note := RedteamSettleTask(offCtx, handle, rec, redteamTaskID(store), 5*time.Second)
 	if closed != 1 || failed != 0 {
 		t.Fatalf("settle with the switch off = closed %d failed %d (%s)", closed, failed, note)
 	}
