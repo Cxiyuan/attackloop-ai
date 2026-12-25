@@ -1,0 +1,407 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// GetShell session kinds (redteam_sessions.kind).
+const (
+	RedteamKindCmdHTTP      = "cmd_http"
+	RedteamKindWebshellHTTP = "webshell_http"
+	RedteamKindOOBBlind     = "oob_blind"
+)
+
+// GetShell session states (redteam_sessions.state). An active session is the
+// only state getshell_exec accepts; stale means the seed or authentication
+// exchange is gone, closed means it was torn down, cleanup_failed means the
+// teardown attempt failed and the operator has to look at it.
+const (
+	RedteamStateActive        = "active"
+	RedteamStateStale         = "stale"
+	RedteamStateClosed        = "closed"
+	RedteamStateCleanupFailed = "cleanup_failed"
+)
+
+// RedteamSessionActions (redteam_session_actions.action).
+const (
+	RedteamActionOpen    = "open"
+	RedteamActionExec    = "exec"
+	RedteamActionUpload  = "upload"
+	RedteamActionDown    = "download"
+	RedteamActionClose   = "close"
+	RedteamActionCleanup = "cleanup"
+)
+
+// RedteamSessionLimits bounds one task's red-team footprint. They are enforced
+// by the tools before anything is sent; the repository only reports counts.
+const (
+	MaxActiveRedteamSessions = 8
+	MaxRedteamExecPerSession = 100
+	MaxRedteamOutputBytes    = 64 * 1024
+	MaxRedteamCommandBytes   = 1024
+	RedteamExecTimeout       = 30 * time.Second
+	RedteamSessionTTLDefault = 30 * time.Minute
+	RedteamSessionTTLMax     = 2 * time.Hour
+)
+
+// RedteamSession is one target-bound foothold. It never carries credential
+// material: the traffic store keeps the bytes of seed_exchange_id.
+type RedteamSession struct {
+	ID               int64           `json:"id"`
+	TaskID           string          `json:"task_id"`
+	ExplorationID    int64           `json:"exploration_id"`
+	IntentID         int64           `json:"intent_id,omitempty"`
+	Kind             string          `json:"kind"`
+	State            string          `json:"state"`
+	Host             string          `json:"host"`
+	URL              string          `json:"url"`
+	Method           string          `json:"method"`
+	Param            string          `json:"param,omitempty"`
+	Location         string          `json:"location,omitempty"`
+	SeedExchangeID   string          `json:"seed_exchange_id"`
+	AuthExchangeID   string          `json:"auth_exchange_id,omitempty"`
+	MarkerHash       string          `json:"marker_hash"`
+	VerifiedAt       *time.Time      `json:"verified_at,omitempty"`
+	LastUsedAt       *time.Time      `json:"last_used_at,omitempty"`
+	ExpiresAt        time.Time       `json:"expires_at"`
+	Cleanup          json.RawMessage `json:"cleanup"`
+	EvidenceIDs      []string        `json:"evidence_ids"`
+	CapabilityNodeID int64           `json:"capability_node_id,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+}
+
+// RedteamSessionAction is one audit row for a session. Only digests and lengths
+// of the command and the output are stored.
+type RedteamSessionAction struct {
+	ID            int64    `json:"id"`
+	SessionID     int64    `json:"session_id"`
+	TaskID        string   `json:"task_id"`
+	IntentID      int64    `json:"intent_id,omitempty"`
+	Action        string   `json:"action"`
+	CommandSHA256 string   `json:"command_sha256,omitempty"`
+	CommandLen    int      `json:"command_len,omitempty"`
+	OutputSHA256  string   `json:"output_sha256,omitempty"`
+	OutputLen     int      `json:"output_len,omitempty"`
+	Status        string   `json:"status"`
+	ExchangeIDs   []string `json:"exchange_ids"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+const redteamSessionCols = `id, task_id, exploration_id, COALESCE(intent_id,0), kind, state, host, url, method,
+COALESCE(param,''), COALESCE(location,''), seed_exchange_id, COALESCE(auth_exchange_id,''), marker_hash,
+verified_at, last_used_at, expires_at, cleanup, evidence_ids, COALESCE(capability_node_id,0), created_at, updated_at`
+
+func scanRedteamSession(rows *sql.Rows) (*RedteamSession, error) {
+	var (
+		s              RedteamSession
+		verified       sql.NullTime
+		lastUsed       sql.NullTime
+		cleanup        []byte
+		evidenceIDs    []string
+		capabilityNode sql.NullInt64
+	)
+	if err := rows.Scan(&s.ID, &s.TaskID, &s.ExplorationID, &s.IntentID, &s.Kind, &s.State, &s.Host, &s.URL,
+		&s.Method, &s.Param, &s.Location, &s.SeedExchangeID, &s.AuthExchangeID, &s.MarkerHash,
+		&verified, &lastUsed, &s.ExpiresAt, &cleanup, &evidenceIDs, &capabilityNode, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if verified.Valid {
+		t := verified.Time
+		s.VerifiedAt = &t
+	}
+	if lastUsed.Valid {
+		t := lastUsed.Time
+		s.LastUsedAt = &t
+	}
+	if capabilityNode.Valid {
+		s.CapabilityNodeID = capabilityNode.Int64
+	}
+	if len(cleanup) > 0 {
+		s.Cleanup = json.RawMessage(cleanup)
+	}
+	if evidenceIDs == nil {
+		evidenceIDs = []string{}
+	}
+	s.EvidenceIDs = evidenceIDs
+	return &s, nil
+}
+
+// CreateRedteamSession inserts one verified session and returns its id.
+func (d *DB) CreateRedteamSession(ctx context.Context, s RedteamSession) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	cleanup := s.Cleanup
+	if len(cleanup) == 0 {
+		cleanup = json.RawMessage(`{}`)
+	}
+	if !json.Valid(cleanup) {
+		return 0, errors.New("cleanup payload is not JSON")
+	}
+	evidence := s.EvidenceIDs
+	if evidence == nil {
+		evidence = []string{}
+	}
+	var intent any
+	if s.IntentID > 0 {
+		intent = s.IntentID
+	}
+	var capability any
+	if s.CapabilityNodeID > 0 {
+		capability = s.CapabilityNodeID
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `INSERT INTO redteam_sessions
+(task_id, exploration_id, intent_id, kind, state, host, url, method, param, location,
+ seed_exchange_id, auth_exchange_id, marker_hash, verified_at, last_used_at, expires_at,
+ cleanup, evidence_ids, capability_node_id)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+RETURNING id`,
+		s.TaskID, s.ExplorationID, intent, s.Kind, s.State, s.Host, s.URL, s.Method, s.Param, s.Location,
+		s.SeedExchangeID, s.AuthExchangeID, s.MarkerHash, s.VerifiedAt, s.LastUsedAt, s.ExpiresAt,
+		string(cleanup), evidence, capability).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// GetRedteamSession reads one session by id.
+func (d *DB) GetRedteamSession(ctx context.Context, id int64) (*RedteamSession, error) {
+	if d == nil {
+		return nil, errors.New("database unavailable")
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+redteamSessionCols+` FROM redteam_sessions WHERE id=$1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, sql.ErrNoRows
+	}
+	return scanRedteamSession(rows)
+}
+
+// RedteamSessionsByTask lists a task's sessions in the given states, newest
+// first. An empty states slice lists every state.
+func (d *DB) RedteamSessionsByTask(ctx context.Context, taskID string, states []string, limit int) ([]*RedteamSession, error) {
+	if d == nil {
+		return nil, errors.New("database unavailable")
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, errors.New("task id is required")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	query := `SELECT ` + redteamSessionCols + ` FROM redteam_sessions WHERE task_id=$1`
+	args := []any{taskID}
+	if len(states) > 0 {
+		placeholders := make([]string, 0, len(states))
+		for _, state := range states {
+			args = append(args, state)
+			placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+		}
+		query += ` AND state IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY id DESC LIMIT $%d`, len(args))
+	rows, err := d.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*RedteamSession
+	for rows.Next() {
+		s, err := scanRedteamSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// CountActiveRedteamSessions counts the task's active sessions.
+func (d *DB) CountActiveRedteamSessions(ctx context.Context, taskID string) (int, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	var n int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM redteam_sessions WHERE task_id=$1 AND state='active'`,
+		strings.TrimSpace(taskID)).Scan(&n)
+	return n, err
+}
+
+// SetRedteamSessionState updates the state and, when given, the cleanup payload.
+func (d *DB) SetRedteamSessionState(ctx context.Context, id int64, state string, cleanup json.RawMessage) error {
+	if d == nil {
+		return errors.New("database unavailable")
+	}
+	if len(cleanup) > 0 && !json.Valid(cleanup) {
+		return errors.New("cleanup payload is not JSON")
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if len(cleanup) > 0 {
+		res, err = d.ExecContext(ctx, `UPDATE redteam_sessions SET state=$2, cleanup=$3::jsonb, updated_at=now() WHERE id=$1`, id, state, string(cleanup))
+	} else {
+		res, err = d.ExecContext(ctx, `UPDATE redteam_sessions SET state=$2, updated_at=now() WHERE id=$1`, id, state)
+	}
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// TouchRedteamSession records the last use and the renewed expiry.
+func (d *DB) TouchRedteamSession(ctx context.Context, id int64, lastUsed, expiresAt time.Time) error {
+	if d == nil {
+		return errors.New("database unavailable")
+	}
+	_, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET last_used_at=$2, expires_at=$3, updated_at=now() WHERE id=$1`,
+		id, lastUsed, expiresAt)
+	return err
+}
+
+// SetRedteamSessionCapability records the capability fact that proves a session.
+func (d *DB) SetRedteamSessionCapability(ctx context.Context, id, capabilityNodeID int64) error {
+	if d == nil {
+		return errors.New("database unavailable")
+	}
+	_, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET capability_node_id=$2, updated_at=now() WHERE id=$1`,
+		id, capabilityNodeID)
+	return err
+}
+
+// AppendRedteamSessionEvidence adds exchange ids to a session's evidence list.
+func (d *DB) AppendRedteamSessionEvidence(ctx context.Context, id int64, ids []string) error {
+	if d == nil {
+		return errors.New("database unavailable")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := d.ExecContext(ctx, `UPDATE redteam_sessions
+SET evidence_ids = (SELECT ARRAY(SELECT DISTINCT unnest(evidence_ids || $2::text[]))), updated_at=now()
+WHERE id=$1`, id, ids)
+	return err
+}
+
+// AddRedteamSessionAction appends one audit row.
+func (d *DB) AddRedteamSessionAction(ctx context.Context, a RedteamSessionAction) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	if a.ExchangeIDs == nil {
+		a.ExchangeIDs = []string{}
+	}
+	var intent any
+	if a.IntentID > 0 {
+		intent = a.IntentID
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `INSERT INTO redteam_session_actions
+(session_id, task_id, intent_id, action, command_sha256, command_len, output_sha256, output_len, status, exchange_ids)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+		a.SessionID, a.TaskID, intent, a.Action, a.CommandSHA256, a.CommandLen, a.OutputSHA256, a.OutputLen, a.Status, a.ExchangeIDs).Scan(&id)
+	return id, err
+}
+
+// CountRedteamSessionActions counts the session's rows of one action.
+func (d *DB) CountRedteamSessionActions(ctx context.Context, sessionID int64, action string) (int, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	var n int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM redteam_session_actions WHERE session_id=$1 AND action=$2`,
+		sessionID, action).Scan(&n)
+	return n, err
+}
+
+// ExpireRedteamSessions marks every session that is past expires_at as stale,
+// for the states given. It returns how many rows changed. Called at startup so a
+// restart never resumes a foothold.
+func (d *DB) ExpireRedteamSessions(ctx context.Context, states []string) (int64, error) {
+	if d == nil {
+		return 0, errors.New("database unavailable")
+	}
+	if len(states) == 0 {
+		states = []string{RedteamStateActive}
+	}
+	args := make([]any, 0, len(states))
+	placeholders := make([]string, 0, len(states))
+	for _, state := range states {
+		args = append(args, state)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+	}
+	res, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET state='stale', updated_at=now()
+WHERE expires_at < now() AND state IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// DB exposes the handle for task-scoped bookkeeping that is not graph data, such
+// as red-team session rows. Callers must scope every query by exploration or
+// task themselves; this accessor adds no filtering.
+func (s *ExplorationStore) DB() *DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
+// RedteamSessions returns this exploration's sessions in the given states,
+// newest first. An empty states slice lists every state.
+func (s *ExplorationStore) RedteamSessions(ctx context.Context, states []string, limit int) ([]*RedteamSession, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database unavailable")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	query := `SELECT ` + redteamSessionCols + ` FROM redteam_sessions WHERE exploration_id=$1`
+	args := []any{s.expID}
+	if len(states) > 0 {
+		placeholders := make([]string, 0, len(states))
+		for _, state := range states {
+			args = append(args, state)
+			placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+		}
+		query += ` AND state IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY id DESC LIMIT $%d`, len(args))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*RedteamSession
+	for rows.Next() {
+		sess, err := scanRedteamSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}

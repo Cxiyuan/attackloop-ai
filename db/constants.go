@@ -63,3 +63,13 @@ const FactSubtypeDiscoveryCoverage = "discovery_coverage"
 // reviewed project as a whole (a role, an authorization rule, a state transition,
 // a shared defense). They stay ordinary facts otherwise.
 const FactSubtypeProjectInvariant = "project_invariant"
+
+// FactSubtypeWAFProfile tags kind=fact nodes written only by the WAF-bypass
+// tools. It is tool-owned: record_fact refuses to create it, so an agent cannot
+// declare a WAF profile of its own.
+const FactSubtypeWAFProfile = "waf_profile"
+
+// FactSubtypeFoothold tags kind=fact nodes written only by the GetShell tools
+// once a target-bound session passed its marker verification. It is tool-owned:
+// record_fact refuses to create it, so writing text is never proof of a shell.
+const FactSubtypeFoothold = "foothold"

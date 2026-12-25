@@ -530,7 +530,13 @@ func recordingWireURL(req wire.RawHTTPRequest, head []byte) string {
 }
 
 func recordWireExchange(ctx context.Context, req wire.RawHTTPRequest, res wire.RawHTTPResult, failure string) (string, error) {
-	rec := WireRecorderFrom(ctx)
+	return recordWireExchangeTo(ctx, WireRecorderFrom(ctx), req, res, failure)
+}
+
+// recordWireExchangeTo writes one exchange through an explicit recorder. The
+// red-team tools pass their per-task recorder here so evidence is recorded even
+// when global traffic capture is off.
+func recordWireExchangeTo(ctx context.Context, rec WireRecorder, req wire.RawHTTPRequest, res wire.RawHTTPResult, failure string) (string, error) {
 	if rec == nil {
 		return "", errors.New("wire recorder is not configured for this run")
 	}
