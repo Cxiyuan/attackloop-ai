@@ -2021,6 +2021,38 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 	}
 }
 
+// The close note and the close warning are assembled from parts that may be empty: a
+// settlement without a cleanup failure, a cleanup without a warning, a record with no
+// missing facts. A separator must never survive a missing part, because the operator
+// reads the note as one sentence and a dangling or doubled "; " reads as a bug in the
+// close, not as prose.
+func TestJoinNotePartsKeepsSeparatorsTidy(t *testing.T) {
+	cases := []struct {
+		name  string
+		parts []string
+		want  string
+	}{
+		{"empty first part", []string{"", "the session could not be closed cleanly"}, "the session could not be closed cleanly"},
+		{"empty last part", []string{"the session was already closed", ""}, "the session was already closed"},
+		{"two empty parts in the middle", []string{"the session was closed", "", "", "the cleanup did not complete"}, "the session was closed; the cleanup did not complete"},
+		{"all parts empty", []string{"", "", ""}, ""},
+		{"whitespace only parts", []string{" ", "\t", ""}, ""},
+		{"one part only", []string{"the session was already closed"}, "the session was already closed"},
+	}
+	for _, tc := range cases {
+		got := joinNoteParts(tc.parts...)
+		if got != tc.want {
+			t.Fatalf("%s: joinNoteParts(%q) = %q, want %q", tc.name, tc.parts, got, tc.want)
+		}
+		if strings.HasPrefix(got, ";") || strings.HasSuffix(got, ";") {
+			t.Fatalf("%s: %q carries a dangling separator", tc.name, got)
+		}
+		if strings.Contains(got, "; ;") || strings.Contains(got, ";;") {
+			t.Fatalf("%s: %q carries a doubled separator", tc.name, got)
+		}
+	}
+}
+
 // A closing record that already landed when the write failed must be reused: the
 // settlement must not write a second closing fact and must not report the record as
 // missing. The injected hook keeps this settlement from writing its own closing fact,
@@ -2078,6 +2110,116 @@ func TestRedteamSettleReusesAnExistingClosingFootholdFact(t *testing.T) {
 	}
 	if len(live) != 1 || live[0] != seeded {
 		t.Fatalf("live closing foothold facts = %v, want exactly the seeded %d", live, seeded)
+	}
+}
+
+// The closing-record lookup decides whether a retry may write a second closing fact, so
+// it has to name only a live fact of this session that already states what is about to be
+// recorded; a fact of another session or of another state is not a substitute.
+func TestRedteamFootholdFactForSessionFindsTheRecordedState(t *testing.T) {
+	store := guardTaskStore(t)
+	const sessionID int64 = 4242
+	// The open-time fact is live and belongs to the session, but it says "active":
+	// reusing it as the closing record would claim the session was never closed.
+	addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateActive,
+	}, "confirmed")
+	// A live closing fact of another session must not be reused either.
+	addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID + 1, "state": db.RedteamStateClosed,
+	}, "confirmed")
+	want := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateClosed,
+	}, "confirmed")
+
+	settler := redteamSettler{handle: store.DB(), store: store, origin: "system"}
+	got, err := settler.footholdFactForSession(sessionID, db.RedteamStateClosed)
+	if err != nil {
+		t.Fatalf("footholdFactForSession: %v", err)
+	}
+	if got != want {
+		t.Fatalf("foothold fact = %d, want the live closing record %d", got, want)
+	}
+}
+
+// No live fact in the recorded state is a normal outcome: the caller then knows it still
+// has to write the closing record, so an absent result is (0, nil) and not an error.
+func TestRedteamFootholdFactForSessionWithoutAMatchingRecord(t *testing.T) {
+	store := guardTaskStore(t)
+	addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": 7, "state": db.RedteamStateActive,
+	}, "confirmed")
+
+	settler := redteamSettler{handle: store.DB(), store: store, origin: "system"}
+	got, err := settler.footholdFactForSession(7, db.RedteamStateClosed)
+	if err != nil {
+		t.Fatalf("footholdFactForSession: %v", err)
+	}
+	if got != 0 {
+		t.Fatalf("foothold fact = %d, want 0 for an absent closing record", got)
+	}
+}
+
+// A failed query must not look like an absent record: (0, nil) would let the caller retry
+// and write a second closing fact next to one whose presence it never established. The
+// handle is closed on purpose to make FactsBySubtype fail, and the task row is removed
+// through a fresh connection so no cleanup closes this handle a second time.
+func TestRedteamFootholdFactForSessionReportsAQueryFailure(t *testing.T) {
+	handle := testDB(t)
+	task, err := handle.CreateTaskWithOptions("foothold lookup failure", "exercise a foothold lookup whose query fails", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	store := handle.Exploration(task.ExplorationID)
+	t.Cleanup(func() {
+		fresh := testDB(t)
+		_ = fresh.DeleteTask(task.ID)
+		_ = fresh.Close()
+	})
+	if err := handle.Close(); err != nil {
+		t.Fatalf("close the db handle: %v", err)
+	}
+
+	settler := redteamSettler{handle: handle, store: store, origin: "system"}
+	got, err := settler.footholdFactForSession(1, db.RedteamStateClosed)
+	if err == nil {
+		t.Fatalf("a failed query returned (%d, nil), want an error", got)
+	}
+}
+
+// The retire fallback must keep the record it is about to record: an AddNode whose COMMIT
+// was uncertain can return an error and still have written the closing fact, so dismissing
+// every live fact would leave the open-time "active" one as the newest and the overview
+// would go back to reporting a session that no longer exists.
+func TestRedteamRetireStaleFootholdFactsKeepsTheRecordedState(t *testing.T) {
+	store := guardTaskStore(t)
+	const sessionID int64 = 909
+	openTime := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateActive,
+	}, "confirmed")
+	closing := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateClosed,
+	}, "confirmed")
+	otherSession := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID + 1, "state": db.RedteamStateActive,
+	}, "confirmed")
+
+	settler := redteamSettler{handle: store.DB(), store: store, origin: "system"}
+	retired, err := settler.retireStaleFootholdFacts(sessionID, db.RedteamStateClosed)
+	if err != nil {
+		t.Fatalf("retireStaleFootholdFacts: %v", err)
+	}
+	if retired != 1 {
+		t.Fatalf("retired = %d, want only the open-time fact", retired)
+	}
+	if got := nodeState(t, store, openTime); got != factRetiredState {
+		t.Fatalf("open-time fact state = %q, want %q", got, factRetiredState)
+	}
+	if got := nodeState(t, store, closing); got != "confirmed" {
+		t.Fatalf("closing fact state = %q, want it left live", got)
+	}
+	if got := nodeState(t, store, otherSession); got != "confirmed" {
+		t.Fatalf("another session's fact state = %q, want it left alone", got)
 	}
 }
 
