@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1864,5 +1865,121 @@ func TestGetShellCloseReportsAnUnretirableCapability(t *testing.T) {
 	}
 	if sess.State != db.RedteamStateCleanupFailed {
 		t.Fatalf("stored state = %q", sess.State)
+	}
+	// The closing capability fact must not claim "closed" while the report says
+	// cleanup_failed.
+	for _, n := range capabilityFactsForSession(t, store, out.SessionID) {
+		var p struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		if p.Status == "closed" {
+			t.Fatalf("the closing capability fact still says closed: node %d", n.ID)
+		}
+	}
+}
+
+// capabilityFactsForSession lists the capability facts whose holder names the session.
+func capabilityFactsForSession(t *testing.T, store *db.ExplorationStore, sessionID int64) []*db.Node {
+	t.Helper()
+	nodes, err := store.FactsBySubtype(db.FactSubtypeCapability)
+	if err != nil {
+		t.Fatalf("read capability facts: %v", err)
+	}
+	holder := fmt.Sprintf("foothold:%d", sessionID)
+	var out []*db.Node
+	for _, n := range nodes {
+		var p struct {
+			Holder string `json:"holder"`
+		}
+		if json.Unmarshal(n.Payload, &p) == nil && p.Holder == holder {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// The closing foothold fact runs on a detached context; a failure is reported, and the
+// session is still settled rather than left half-recorded.
+func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
+		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
+		"template": "127.0.0.1; {{CMD}}",
+	})
+	if opened.IsError {
+		t.Fatalf("open failed: %s", opened.Flatten())
+	}
+	var out struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(opened.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.ClosingFootholdNode = func() error { return errors.New("injected closing foothold failure") }
+
+	closing := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": out.SessionID})
+	if closing.IsError {
+		t.Fatalf("close failed: %s", closing.Flatten())
+	}
+	var closed struct {
+		State string `json:"state"`
+		Note  string `json:"note"`
+	}
+	if err := json.Unmarshal([]byte(closing.Flatten()), &closed); err != nil {
+		t.Fatalf("close output: %v %q", err, closing.Flatten())
+	}
+	if closed.State != db.RedteamStateClosed {
+		t.Fatalf("state = %q, want closed", closed.State)
+	}
+	if !strings.Contains(closed.Note, "closing foothold fact could not be written") {
+		t.Fatalf("the missing closing record is not reported: %q", closed.Note)
+	}
+	// The capability is still retired, and the newest foothold fact for the session is
+	// the open-time one only because the closing one failed: it must not be the newest
+	// as "closed" while the DB says closed but the record is missing.
+	if got := liveHeldCapabilities(t, store); len(got) != 0 {
+		t.Fatalf("the held capability survived: %v", got)
+	}
+	sess, err := store.DB().GetRedteamSession(context.Background(), out.SessionID)
+	if err != nil || sess.State != db.RedteamStateClosed {
+		t.Fatalf("stored state = %v, %v", sess, err)
+	}
+}
+
+// A settle on a session whose exploration is gone must not panic: the missing graph is a
+// failed teardown, reported as such.
+func TestRedteamSettleWithoutExplorationDoesNotPanic(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	sess := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	sess.CapabilityNodeID = 4242 // a capability the missing exploration would hold
+	id, err := handle.CreateRedteamSession(context.Background(), sess)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	// The session belongs to an exploration that does not exist, so the store is nil.
+	missing := handle.Exploration(999999999)
+	settler := redteamSettler{handle: handle, store: missing, origin: "system"}
+	result := settler.settle(context.Background(), &db.RedteamSession{
+		ID: id, TaskID: taskID, Kind: db.RedteamKindCmdHTTP, State: db.RedteamStateActive,
+		Host: "127.0.0.1", URL: "http://127.0.0.1/x", CapabilityNodeID: 4242,
+		ExpiresAt: time.Now().Add(time.Hour), Cleanup: []byte(`{}`),
+	}, true)
+	if result.State != db.RedteamStateCleanupFailed {
+		t.Fatalf("state = %q, want cleanup_failed", result.State)
+	}
+	if !strings.Contains(result.Reason, "cannot be retired") {
+		t.Fatalf("reason = %q", result.Reason)
 	}
 }

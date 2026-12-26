@@ -186,9 +186,14 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	// teardown, not a closed session with a note.
 	if sess.CapabilityNodeID > 0 {
 		retireErr := error(nil)
-		if hook := redteamEvidenceHooks.RetireCapability; hook != nil {
-			retireErr = hook()
-		} else {
+		switch {
+		case redteamEvidenceHooks.RetireCapability != nil:
+			retireErr = redteamEvidenceHooks.RetireCapability()
+		case st.store == nil:
+			// The exploration is gone, so the capability cannot be retired: that is a
+			// failed teardown, not a panic.
+			retireErr = errors.New("the exploration graph is unavailable, so the held capability cannot be retired")
+		default:
 			retireErr = st.store.SetNodeState(sess.CapabilityNodeID, factRetiredState)
 		}
 		if retireErr != nil {
@@ -234,17 +239,21 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		return out
 	}
 	out.State, out.Cleaned, out.Reason = state, cleaned, reason
-	if warning := st.writeClosingFacts(ctx, sess, out); warning != "" {
+	recordCtx, cancelRecord := redteamStateCtx()
+	defer cancelRecord()
+	if warning := st.writeClosingFacts(recordCtx, sess, out); warning != "" {
 		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
 	}
-	if warning := st.writeAudit(ctx, sess, out, doCleanup); warning != "" {
+	if warning := st.writeAudit(recordCtx, sess, out, doCleanup); warning != "" {
 		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
 	}
 	if out.Warning != "" {
 		slog.Error("[redteam] session closed but its record is incomplete", "session", sess.ID, "warning", out.Warning)
 	}
 	if state == db.RedteamStateCleanupFailed {
-		out.Note = "the session could not be cleaned up: an artifact may remain on the target. The operator must be told"
+		// Append, never replace: a retire or state failure is the reason the operator
+		// has to see.
+		out.Note = strings.TrimSpace(out.Note + "; the session could not be closed cleanly: " + reason)
 	}
 	return out
 }
@@ -269,15 +278,28 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 		payload["verified_at"] = redteamNowRFC3339(*sess.VerifiedAt)
 	}
 	payload["expires_at"] = redteamNowRFC3339(sess.ExpiresAt)
-	if id, err := st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil); err != nil {
-		warnings = append(warnings, "the closing foothold fact could not be written: "+err.Error())
-	} else if st.intent > 0 {
-		if err := st.store.Link(st.intent, db.RelYields, id); err != nil {
+	var (
+		closingID   int64
+		footholdErr error
+	)
+	if hook := redteamEvidenceHooks.ClosingFootholdNode; hook != nil {
+		footholdErr = hook()
+	} else {
+		closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
+	}
+	if footholdErr != nil {
+		warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+	} else if closingID > 0 && st.intent > 0 {
+		if err := st.store.Link(st.intent, db.RelYields, closingID); err != nil {
 			warnings = append(warnings, "the closing foothold fact could not be linked: "+err.Error())
 		}
 	}
+	capStatus := "closed"
+	if out.State != db.RedteamStateClosed {
+		capStatus = out.State
+	}
 	capPayload := map[string]any{
-		"subtype": db.FactSubtypeCapability, "status": "closed",
+		"subtype": db.FactSubtypeCapability, "status": capStatus,
 		"holder": fmt.Sprintf("foothold:%d", sess.ID), "verb": "execute_command",
 		"object": sess.Host, "confidence": "observed", "verified": false,
 		"evidence": fmt.Sprintf("session %d is %s", sess.ID, out.State),
@@ -931,6 +953,8 @@ var redteamEvidenceHooks struct {
 	RetireCapability func() error
 	// ClosingCapabilityNode fails the closing capability fact written by the settlement.
 	ClosingCapabilityNode func() error
+	// ClosingFootholdNode fails the closing foothold fact written by the settlement.
+	ClosingFootholdNode func() error
 }
 
 // redteamStateCtx is the context for a session state write. It is detached from
