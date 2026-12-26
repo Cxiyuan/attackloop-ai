@@ -137,6 +137,18 @@ type redteamSettler struct {
 	intent int64
 }
 
+// joinSettlementNote joins the non-empty parts of a settlement note with "; ", so a
+// note that starts empty never grows a dangling separator.
+func joinSettlementNote(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "; ")
+}
+
 // settle closes the session: it removes the artifact when it can, writes the
 // state, the closing facts and the audit rows, and never reports a cleanup it
 // did not perform.
@@ -230,10 +242,16 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		out.Reason = "the session state could not be updated: " + stateErr.Error()
 		out.StateWriteFailed = true
 		out.Note = "the session state could not be updated; it may still be active"
-		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+		// The audit row is the only trace of a close that could not be recorded, so it
+		// runs on a detached context too: a caller that already timed out must not erase
+		// the evidence that the state write did not land.
+		auditCtx, cancelAudit := redteamStateCtx()
+		_, aerr := st.handle.AddRedteamSessionAction(auditCtx, db.RedteamSessionAction{
 			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
 			Action: db.RedteamActionClose, Status: "state_write_failed",
-		}); aerr != nil {
+		})
+		cancelAudit()
+		if aerr != nil {
 			out.Warning = "the close audit row could not be written either: " + aerr.Error()
 		}
 		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", stateErr)
@@ -254,7 +272,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	if state == db.RedteamStateCleanupFailed {
 		// Append, never replace: a retire or state failure is the reason the operator
 		// has to see.
-		out.Note = strings.TrimSpace(out.Note + "; the session could not be closed cleanly: " + reason)
+		out.Note = joinSettlementNote(out.Note, "the session could not be closed cleanly: "+reason)
 	}
 	return out
 }
@@ -291,15 +309,23 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 	if footholdErr != nil {
 		// A failed AddNode may have been an uncertain commit, so check whether the
 		// closing record landed anyway before writing a second one; only then retry, and
-		// only once. Finally correct the record: a live "active" foothold fact for a
-		// closed session would make redteamFootholdOverview believe it still exists.
-		if written, werr := st.footholdFactForSession(sess.ID, out.State); werr == nil && written > 0 {
+		// only once. When the check itself fails the record is uncertain: a retry could
+		// write a duplicate, so none is attempted and the operator is told. Finally
+		// correct the record: a live "active" foothold fact for a closed session would
+		// make redteamFootholdOverview believe it still exists.
+		written, checkErr := st.footholdFactForSession(sess.ID, out.State)
+		switch {
+		case checkErr != nil:
+			warnings = append(warnings, "the closing record is uncertain and was not retried: the closing foothold fact could not be written ("+footholdErr.Error()+") and its presence could not be checked ("+checkErr.Error()+")")
+		case written > 0:
 			closingID, footholdErr = written, nil
-		} else if hook := redteamEvidenceHooks.ClosingFootholdNode; hook == nil {
+		case redteamEvidenceHooks.ClosingFootholdNode == nil:
 			closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
 		}
 		if footholdErr != nil {
-			warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+			if checkErr == nil {
+				warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+			}
 			if retired, rerr := st.retireStaleFootholdFacts(sess.ID); rerr != nil {
 				warnings = append(warnings, "the session's stale foothold facts could not be retired: "+rerr.Error())
 			} else if retired > 0 {

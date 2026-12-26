@@ -2012,6 +2012,106 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 	}
 }
 
+// A closing record that already landed when the write failed must be reused: the
+// settlement must not write a second closing fact and must not report the record as
+// missing. The injected hook keeps this settlement from writing its own closing fact,
+// so the pre-seeded one is the only candidate the failed-write check can find.
+func TestRedteamSettleReusesAnExistingClosingFootholdFact(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	created := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	id, err := handle.CreateRedteamSession(context.Background(), created)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	seeded, err := store.AddNode(db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": id,
+		"kind": db.RedteamKindCmdHTTP, "state": db.RedteamStateClosed,
+	}, 0, "confirmed", "system", nil)
+	if err != nil {
+		t.Fatalf("seed the closing foothold fact: %v", err)
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.ClosingFootholdNode = func() error {
+		return errors.New("injected closing foothold failure")
+	}
+
+	sess, err := handle.GetRedteamSession(context.Background(), id)
+	if err != nil {
+		t.Fatalf("read session: %v", err)
+	}
+	settler := redteamSettler{handle: handle, store: store, origin: "system"}
+	result := settler.settle(context.Background(), sess, true)
+	if result.State != db.RedteamStateClosed || !result.Cleaned {
+		t.Fatalf("settle = %+v, want a clean close", result)
+	}
+	if strings.Contains(result.Warning, "closing foothold fact could not be written") {
+		t.Fatalf("the reused closing record is reported as missing: %q", result.Warning)
+	}
+	facts, err := store.FactsBySubtype(db.FactSubtypeFoothold)
+	if err != nil {
+		t.Fatalf("read foothold facts: %v", err)
+	}
+	var live []int64
+	for _, n := range facts {
+		if isInactiveChainNode(n) {
+			continue
+		}
+		var p struct {
+			SessionID int64  `json:"session_id"`
+			State     string `json:"state"`
+		}
+		if json.Unmarshal(n.Payload, &p) == nil && p.SessionID == id && p.State == db.RedteamStateClosed {
+			live = append(live, n.ID)
+		}
+	}
+	if len(live) != 1 || live[0] != seeded {
+		t.Fatalf("live closing foothold facts = %v, want exactly the seeded %d", live, seeded)
+	}
+}
+
+// A caller context that is already cancelled must not erase the audit row that records a
+// failed state write: the settlement records it on its own detached context.
+func TestRedteamSettleAuditsAFailedStateWriteWithACancelledContext(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	created := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	id, err := handle.CreateRedteamSession(context.Background(), created)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.StateWrite = func() error { return errors.New("injected state failure") }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	settler := redteamSettler{handle: handle, store: store, origin: "system"}
+	result := settler.settle(ctx, &db.RedteamSession{
+		ID: id, TaskID: taskID, Kind: db.RedteamKindCmdHTTP, State: db.RedteamStateActive,
+		Host: "127.0.0.1", URL: "http://127.0.0.1/x",
+		ExpiresAt: time.Now().Add(time.Hour), Cleanup: []byte(`{}`),
+	}, true)
+	if !result.StateWriteFailed || result.State != db.RedteamStateCleanupFailed {
+		t.Fatalf("settle = %+v, want a failed state write", result)
+	}
+	if got := countSessionActions(t, handle, id, db.RedteamActionClose); got != 1 {
+		t.Fatalf("close audit rows = %d, want 1 despite the cancelled caller context", got)
+	}
+	var status string
+	if err := handle.QueryRowContext(context.Background(),
+		`SELECT status FROM redteam_session_actions WHERE session_id=$1 AND action=$2 ORDER BY id DESC LIMIT 1`,
+		id, db.RedteamActionClose).Scan(&status); err != nil {
+		t.Fatalf("read close audit row: %v", err)
+	}
+	if status != "state_write_failed" {
+		t.Fatalf("audit status = %q, want state_write_failed", status)
+	}
+}
+
 // A settle whose capability node does not exist must fail closed: the retire matches no
 // row (the exploration id is bogus, so the node is out of reach), and that is a failed
 // teardown rather than a silent success.
@@ -2041,5 +2141,38 @@ func TestRedteamSettleWithAMissingCapabilityNode(t *testing.T) {
 	}
 	if !strings.Contains(result.Reason, "was not updated in this exploration") {
 		t.Fatalf("the reason does not name the missing node: %q", result.Reason)
+	}
+	// A failed teardown with no earlier note must not grow a dangling separator, and the
+	// note must name the reason it could not close cleanly.
+	if strings.HasPrefix(result.Note, "; ") {
+		t.Fatalf("the note starts with a dangling separator: %q", result.Note)
+	}
+	if !strings.Contains(result.Note, "the session could not be closed cleanly") {
+		t.Fatalf("the note does not explain the failed close: %q", result.Note)
+	}
+	if !strings.Contains(result.Note, result.Reason) {
+		t.Fatalf("the note does not carry the reason: %q", result.Note)
+	}
+	// The row and its cleanup payload have to agree with the result: cleanup_failed,
+	// not cleaned, and a reason the operator can read.
+	stored, err := handle.GetRedteamSession(context.Background(), id)
+	if err != nil {
+		t.Fatalf("read settled session: %v", err)
+	}
+	if stored.State != db.RedteamStateCleanupFailed {
+		t.Fatalf("stored state = %q, want cleanup_failed", stored.State)
+	}
+	var cleanup struct {
+		Cleaned bool   `json:"cleaned"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(defaultJSONObject(stored.Cleanup), &cleanup); err != nil {
+		t.Fatalf("cleanup payload: %v", err)
+	}
+	if cleanup.Cleaned {
+		t.Fatal("the cleanup payload claims the session was cleaned")
+	}
+	if strings.TrimSpace(cleanup.Reason) == "" {
+		t.Fatal("the cleanup payload has no reason")
 	}
 }
