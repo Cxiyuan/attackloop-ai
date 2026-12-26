@@ -1725,4 +1725,68 @@ func TestGetShellCloseRetiresTheHeldCapability(t *testing.T) {
 	if newest != db.RedteamStateClosed {
 		t.Fatalf("the newest foothold fact for the closed session says %q", newest)
 	}
+	// The production reader the planner uses must report closed too.
+	for _, entry := range redteamFootholdOverview(NewToolSet(store, "worker")) {
+		if id, _ := entry["session_id"].(int64); id != out.SessionID {
+			continue
+		}
+		if state, _ := entry["state"].(string); state != db.RedteamStateClosed {
+			t.Fatalf("redteamFootholdOverview reports %q for the closed session", state)
+		}
+		return
+	}
+	t.Fatal("redteamFootholdOverview does not list the session")
+}
+
+// P1-7: a held capability that cannot be retired turns the close into a failed
+// teardown, and that is reported, not swallowed.
+func TestGetShellCloseReportsAnUnretirableCapability(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
+		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
+		"template": "127.0.0.1; {{CMD}}",
+	})
+	if opened.IsError {
+		t.Fatalf("open failed: %s", opened.Flatten())
+	}
+	var out struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(opened.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.RetireCapability = func() error { return errors.New("injected retire failure") }
+
+	closing := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": out.SessionID})
+	if !closing.IsError {
+		t.Fatalf("an unretired held capability must fail the close: %s", closing.Flatten())
+	}
+	var closed struct {
+		State   string `json:"state"`
+		Cleaned bool   `json:"cleaned"`
+		Note    string `json:"note"`
+	}
+	if err := json.Unmarshal([]byte(closing.Flatten()), &closed); err != nil {
+		t.Fatalf("close output: %v %q", err, closing.Flatten())
+	}
+	if closed.State != db.RedteamStateCleanupFailed || closed.Cleaned {
+		t.Fatalf("close = %+v, want cleanup_failed with cleaned=false", closed)
+	}
+	if !strings.Contains(closed.Note, "could not be retired") {
+		t.Fatalf("the unretired capability is not reported: %q", closed.Note)
+	}
+	sess, err := store.DB().GetRedteamSession(context.Background(), out.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.State != db.RedteamStateCleanupFailed {
+		t.Fatalf("stored state = %q", sess.State)
+	}
 }

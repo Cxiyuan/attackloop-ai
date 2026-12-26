@@ -69,8 +69,12 @@ jobs:
           cache: true
 
       - name: Test secret
-        # Generated for this run only; it is never printed and never leaves the runner.
-        run: echo "ARTEX_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+        # Generated for this run only. ::add-mask:: keeps it out of the log; a value in
+        # the workflow file would be a hardcoded credential even for a test key.
+        run: |
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          echo "ARTEX_SECRET_KEY=$key" >> "$GITHUB_ENV"
 
       - name: gofmt
         run: |

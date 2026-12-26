@@ -376,9 +376,21 @@ func (d *DB) SetRedteamSessionCapability(ctx context.Context, id, capabilityNode
 	if d == nil {
 		return errors.New("database unavailable")
 	}
-	_, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET capability_node_id=$2, updated_at=now() WHERE id=$1`,
+	res, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET capability_node_id=$2, updated_at=now() WHERE id=$1`,
 		id, capabilityNodeID)
-	return err
+	if err != nil {
+		return err
+	}
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return rerr
+	}
+	if n == 0 {
+		// No row updated: the session is gone, and a silent success would leave the
+		// held capability unretirable.
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // AppendRedteamSessionEvidence adds exchange ids to a session's evidence list.

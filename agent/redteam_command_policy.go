@@ -113,7 +113,7 @@ var redteamCredentialPaths = []string{
 // foothold durable.
 var redteamPersistencePaths = []string{
 	".ssh/authorized_keys", "/etc/systemd", "/etc/rc.local", "/etc/cron",
-	"/var/spool/cron", "/etc/sudoers", "startup folder",
+	"/var/spool/cron", "/etc/sudoers",
 }
 
 // redteamBinDirs are the directories a program is invoked from by path.
@@ -146,7 +146,7 @@ var redteamValueFlags = map[string]bool{
 var redteamWriterPrograms = map[string]bool{
 	"cp": true, "mv": true, "tee": true, "dd": true, "install": true,
 	"shred": true, "truncate": true, "fallocate": true, "pv": true,
-	"rsync": true, "ln": true,
+	"rsync": true, "ln": true, "unlink": true,
 }
 
 // redteamBlockDevice prefixes name a raw device whose overwrite destroys data.
@@ -185,6 +185,23 @@ func redteamCommandRefusal(command string) (category, reason string) {
 	normalized := redteamNormalizeCommand(command)
 	if strings.TrimSpace(normalized) == "" {
 		return "empty", "the command is empty after normalisation"
+	}
+	// The same shapes are matched again on the normalised text: `while $IFS true` and
+	// a decoded $'\x2fdev/tcp/…' only become recognisable there.
+	for _, shape := range []struct {
+		marker, category, why string
+	}{
+		{":()", "destructive", "a fork bomb"},
+		{": ()", "destructive", "a fork bomb"},
+		{"while :", "destructive", "an unbounded loop"},
+		{"while true", "destructive", "an unbounded loop"},
+		{"for ((", "destructive", "an unbounded loop"},
+		{"/dev/tcp/", "outbound", "a reverse shell through /dev/tcp"},
+		{"/dev/udp/", "outbound", "a reverse shell through /dev/udp"},
+	} {
+		if strings.Contains(strings.ToLower(normalized), shape.marker) {
+			return shape.category, "the command matches " + shape.why + " (" + shape.marker + ")"
+		}
 	}
 	tokens := redteamExpandBraceTokens(strings.Fields(normalized))
 	for i := range tokens {
@@ -330,10 +347,8 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 			}
 		}
 	case "init", "telinit":
-		// `telinit -t 5 0` takes the level after the timeout; the last non-flag
-		// argument is the run level.
-		for i := len(args) - 1; i >= 0; i-- {
-			a := args[i]
+		// The run level is an ordinary argument that may sit before or after `-t N`.
+		for _, a := range args {
 			if strings.HasPrefix(a, "-") {
 				continue
 			}
@@ -341,7 +356,6 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 			case "0", "1", "6", "s", "S":
 				return "destructive", prog + " " + a + " changes the run level and stops services"
 			}
-			return "", ""
 		}
 	case "find":
 		return redteamFindRefusal(args)
@@ -429,6 +443,15 @@ func redteamMatchProgramName(base string) string {
 			return name
 		}
 	}
+	// `mkfs.ex?` may not match a name in the list but still expands to a formatter.
+	if prefix := base; prefix != "" {
+		if i := strings.IndexAny(prefix, "*?["); i >= 0 {
+			prefix = prefix[:i]
+		}
+		if strings.HasPrefix(prefix, "mkfs") {
+			return "mkfs"
+		}
+	}
 	return ""
 }
 
@@ -452,6 +475,12 @@ func redteamKnownProgramNames() []string {
 	for name := range redteamWriterPrograms {
 		names = append(names, name)
 	}
+	names = append(names,
+		"sh", "bash", "dash", "zsh", "ksh", "ash", "busybox",
+		"python", "python2", "python3", "perl", "ruby", "php", "node", "lua",
+		"mkfs", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs",
+		"mkfs.vfat", "mkfs.fat", "mkfs.minix", "mkfs.f2fs", "mkfs.ntfs", "mkfs.exfat",
+	)
 	return names
 }
 
@@ -662,8 +691,15 @@ func redteamBraceExpansions(pattern string) []string {
 }
 
 func redteamIsBlockDevice(arg string) bool {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return false
+	}
+	// The kernel resolves the path before opening the device: //dev/sda, /dev/./sda
+	// and /dev/../dev/sda are all /dev/sda.
+	cleaned := path.Clean(arg)
 	for _, prefix := range redteamBlockDevicePrefixes {
-		if strings.HasPrefix(arg, prefix) {
+		if strings.HasPrefix(cleaned, prefix) {
 			return true
 		}
 	}
@@ -1160,8 +1196,11 @@ func redteamNormalizeCommand(command string) string {
 			// safe reading (`r${x}m` runs `rm`), and $IFS/$HOME were handled above.
 			_, next, _ := redteamBalanced(command, i+2, '{', '}')
 			i = next
-		case c == '$' && i+1 < len(command) && (redteamIsVarStart(command[i+1]) || strings.IndexByte("0123456789@*#?!$", command[i+1]) >= 0):
-			// $VAR and $1/$@/… are empty to the policy, for the same reason.
+		case c == '$' && i+1 < len(command) && strings.IndexByte("0123456789@*#?!$-", command[i+1]) >= 0:
+			// A special parameter is exactly one character: `r$@m` is `rm`, not `r m`.
+			i++
+		case c == '$' && i+1 < len(command) && redteamIsVarStart(command[i+1]):
+			// $VAR is empty to the policy, and the whole name is consumed.
 			i++
 			for i+1 < len(command) && redteamIsVarPart(command[i+1]) {
 				i++
@@ -1199,30 +1238,26 @@ func redteamNormalizeCommand(command string) string {
 func redteamExpandBraceTokens(tokens []string) []string {
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
-		open := strings.IndexByte(tok, '{')
-		if open < 0 {
+		if !strings.Contains(tok, "{") || !strings.Contains(tok, ",") {
 			out = append(out, tok)
 			continue
 		}
-		close := strings.IndexByte(tok[open:], '}')
-		if close < 0 {
+		// redteamBraceExpansions expands every group, so {r,e}{m,x} yields all four
+		// candidates instead of only the first group.
+		candidates := redteamBraceExpansions(tok)
+		if len(candidates) <= 1 {
 			out = append(out, tok)
 			continue
 		}
-		close += open
-		body := tok[open+1 : close]
-		if !strings.Contains(body, ",") {
-			out = append(out, tok)
-			continue
-		}
-		prefix, suffix := tok[:open], tok[close+1:]
-		members := strings.Split(body, ",")
-		if prefix == "" && suffix == "" {
-			out = append(out, members...)
-			continue
-		}
-		for _, member := range members {
-			out = append(out, prefix+member+suffix)
+		// A token that is only a brace group expands into several words; a token with
+		// surrounding text keeps one candidate word per member.
+		standalone := strings.HasPrefix(tok, "{") && strings.HasSuffix(tok, "}")
+		if standalone {
+			for _, candidate := range candidates {
+				out = append(out, strings.TrimSuffix(strings.TrimPrefix(candidate, "{"), "}"))
+			}
+		} else {
+			out = append(out, candidates...)
 		}
 		if len(out) > 512 {
 			return tokens

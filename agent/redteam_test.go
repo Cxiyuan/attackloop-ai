@@ -389,6 +389,28 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"chown --reference=/etc/shadow /tmp/x", "privilege_escalation"},
 		{"install -o root -g root /tmp/x /tmp/y", "privilege_escalation"},
 		{"install --owner=root /tmp/x /tmp/y", "privilege_escalation"},
+		// P0-1: block devices are resolved before the prefix check.
+		{"dd of=//dev/sda", "destructive"},
+		{"cp /dev/null /dev/./sda", "destructive"},
+		{"cp /dev/null /dev/../dev/sda", "destructive"},
+		{"unlink /etc/passwd", "destructive"},
+		// P0-2: shapes are matched after normalisation too.
+		{"while $IFS true; do :; done", "destructive"},
+		{`cat < $'\x2fdev/tcp/127.0.0.1/4444'`, "outbound"},
+		// P0-3: a special parameter is one character.
+		{"r$@m -rf /", "destructive"},
+		{"r$*m -rf /", "destructive"},
+		{"r$1m -rf /", "destructive"},
+		// P0-4: brace groups combine with substitutions and with each other.
+		{"{$(rm -rf /),x}", "destructive"},
+		{"{r,e}{m,x} -rf /", "destructive"},
+		// P0-5: a globbed formatter or interpreter.
+		{"/sbin/mkfs.ex? /dev/sda", "destructive"},
+		{"/usr/bin/pytho? -m http.server", "outbound"},
+		// P1-8/P1-10: the run level on either side of -t, and real brace members.
+		{"telinit 0 -t 5", "destructive"},
+		{"cp /dev/null /etc/passw{d,e}", "destructive"},
+		{"cp /dev/null /etc/{passwd,foo}", "destructive"},
 		// m1: `preset-all` is persistence; `status enable` names a service and is not.
 		{"systemctl preset-all", "persistence"},
 		// Shape checks.
