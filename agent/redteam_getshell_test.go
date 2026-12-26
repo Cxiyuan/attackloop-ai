@@ -1954,6 +1954,16 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 	if err != nil || sess.State != db.RedteamStateClosed {
 		t.Fatalf("stored state = %v, %v", sess, err)
 	}
+	// No live foothold fact and no overview entry may claim the session is still active:
+	// the stale fact is retired when the closing record cannot be written.
+	if got := activeFootholdFacts(t, store); len(got) != 0 {
+		t.Fatalf("an active foothold fact survived the failed closing record: %v", got)
+	}
+	for _, entry := range redteamFootholdOverview(NewToolSet(store, "worker")) {
+		if id, _ := entry["session_id"].(int64); id == out.SessionID {
+			t.Fatalf("the overview still lists the closed session: %+v", entry)
+		}
+	}
 }
 
 // A settle on a session whose exploration is gone must not panic: the missing graph is a

@@ -194,7 +194,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 			// failed teardown, not a panic.
 			retireErr = errors.New("the exploration graph is unavailable, so the held capability cannot be retired")
 		default:
-			retireErr = st.store.SetNodeState(sess.CapabilityNodeID, factRetiredState)
+			retireErr = st.store.SetNodeStateChecked(sess.CapabilityNodeID, factRetiredState)
 		}
 		if retireErr != nil {
 			cleaned = false
@@ -288,8 +288,22 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 		closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
 	}
 	if footholdErr != nil {
-		warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
-	} else if closingID > 0 && st.intent > 0 {
+		// One retry, then correct the record: a live "active" foothold fact for a closed
+		// session would make redteamFootholdOverview (and the planner) believe a foothold
+		// still exists.
+		if hook := redteamEvidenceHooks.ClosingFootholdNode; hook == nil {
+			closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
+		}
+		if footholdErr != nil {
+			warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+			if retired, rerr := st.retireStaleFootholdFacts(sess.ID); rerr != nil {
+				warnings = append(warnings, "the session's stale foothold facts could not be retired: "+rerr.Error())
+			} else if retired > 0 {
+				warnings = append(warnings, "the session's previous foothold fact was retired instead of superseded by a closing record")
+			}
+		}
+	}
+	if footholdErr == nil && closingID > 0 && st.intent > 0 {
 		if err := st.store.Link(st.intent, db.RelYields, closingID); err != nil {
 			warnings = append(warnings, "the closing foothold fact could not be linked: "+err.Error())
 		}
@@ -834,7 +848,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 			if id <= 0 {
 				continue
 			}
-			if err := t.ts.SetNodeState(id, factRetiredState); err != nil {
+			if err := t.ts.SetNodeStateChecked(id, factRetiredState); err != nil {
 				out.Note = strings.TrimSpace(out.Note + "; a rolled-back fact could not be retired: " + err.Error())
 			}
 		}
@@ -874,6 +888,36 @@ func cmdHTTPCleanupPayload(template string) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return raw
+}
+
+// retireStaleFootholdFacts dismisses the live foothold facts of one session. It is the
+// fallback when the closing record cannot be written: nothing may keep claiming that a
+// closed session still holds a foothold.
+func (st *redteamSettler) retireStaleFootholdFacts(sessionID int64) (int, error) {
+	if st.store == nil {
+		return 0, errors.New("the exploration graph is unavailable")
+	}
+	nodes, err := st.store.FactsBySubtype(db.FactSubtypeFoothold)
+	if err != nil {
+		return 0, err
+	}
+	retired := 0
+	for _, n := range nodes {
+		if isInactiveChainNode(n) {
+			continue
+		}
+		var p struct {
+			SessionID int64 `json:"session_id"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil || p.SessionID != sessionID {
+			continue
+		}
+		if err := st.store.SetNodeStateChecked(n.ID, factRetiredState); err != nil {
+			return retired, err
+		}
+		retired++
+	}
+	return retired, nil
 }
 
 // redteamUploadResidue removes a file that may have landed and reports the
