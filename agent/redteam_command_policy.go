@@ -280,6 +280,11 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 		return "mass_collection", prog + " " + why
 	}
 
+	if prog == "truncate" {
+		if category, reason := redteamTruncateRefusal(args); category != "" {
+			return category, reason
+		}
+	}
 	if redteamWriterPrograms[prog] {
 		for _, a := range args {
 			if redteamIsBlockDevice(a) {
@@ -294,16 +299,21 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 	case "dd":
 		return redteamDdRefusal(args)
 	case "chmod":
-		return redteamModeRefusal("chmod", args)
+		if category, reason := redteamModeRefusal("chmod", args); category != "" {
+			return category, reason
+		}
+		return redteamZeroPermissionRefusal(args)
 	case "install":
 		return redteamModeRefusal("install", args)
 	case "chown", "chgrp":
 		return redteamOwnershipRefusal(prog, args)
 	case "systemctl", "service":
-		// `systemctl enable x` and `service x enable` both carry the subcommand as a
-		// bare word; any other subcommand (status/start/stop) is allowed.
-		for _, a := range []string{"enable", "reenable", "preset"} {
-			if redteamContains(args, a) {
+		// `systemctl enable x` and `service x enable` carry the subcommand as a bare
+		// word; any other subcommand (status, start, is-enabled) is read-only or
+		// reversible and allowed. An exact comparison keeps `is-enabled` out.
+		for _, a := range args {
+			switch a {
+			case "enable", "reenable", "preset":
 				return "persistence", prog + " " + a + " makes the foothold durable"
 			}
 		}
@@ -415,7 +425,23 @@ func redteamRootPath(arg string) bool {
 	if strings.HasPrefix(arg, "~") {
 		return true
 	}
-	return path.Clean(arg) == "/" && strings.HasPrefix(arg, "/")
+	cleaned := path.Clean(arg)
+	if !strings.HasPrefix(cleaned, "/") {
+		return false
+	}
+	// `/*`, `/e*` and `/?*` are the shell's spellings of the root and of a top-level
+	// directory, exactly like `/`.
+	return cleaned == "/" || redteamFirstComponentGlob(cleaned)
+}
+
+// redteamFirstComponentGlob reports whether the first path component of an absolute
+// path is a glob, which the shell expands over the root's entries.
+func redteamFirstComponentGlob(cleaned string) bool {
+	rest := strings.TrimPrefix(cleaned, "/")
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest != "" && strings.ContainsAny(rest, "*?[")
 }
 
 // redteamProtectedPath reports whether deleting or overwriting this path destroys
@@ -429,7 +455,7 @@ func redteamProtectedPath(arg string) bool {
 		return true
 	}
 	cleaned := path.Clean(arg)
-	if cleaned == "/" && strings.HasPrefix(arg, "/") {
+	if strings.HasPrefix(cleaned, "/") && (cleaned == "/" || redteamFirstComponentGlob(cleaned)) {
 		return true
 	}
 	for _, root := range redteamProtectedRoots {
@@ -528,6 +554,74 @@ func redteamModeRefusal(prog string, args []string) (category, reason string) {
 }
 
 // redteamSetuidMode reports whether a mode string requests setuid/setgid.
+// redteamZeroPermissionRefusal catches `chmod 000 <protected path>`, which locks the
+// target out of its own filesystem.
+func redteamZeroPermissionRefusal(args []string) (category, reason string) {
+	mode := ""
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		mode = a
+		break
+	}
+	if mode == "" || !redteamAllOctal(mode) || strings.Trim(mode, "0") != "" {
+		return "", ""
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") || a == mode {
+			continue
+		}
+		if redteamProtectedPath(a) {
+			return "destructive", "chmod " + mode + " locks " + a
+		}
+	}
+	return "", ""
+}
+
+// redteamTruncateRefusal catches `truncate -s 0 <protected path>`.
+func redteamTruncateRefusal(args []string) (category, reason string) {
+	zeroSize := false
+	for i, a := range args {
+		switch a {
+		case "-s", "--size":
+			if i+1 < len(args) && args[i+1] == "0" {
+				zeroSize = true
+			}
+		case "-s0":
+			zeroSize = true
+		}
+		if strings.HasPrefix(a, "--size=") && strings.TrimPrefix(a, "--size=") == "0" {
+			zeroSize = true
+		}
+	}
+	if !zeroSize {
+		return "", ""
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if redteamProtectedPath(a) {
+			return "destructive", "truncate -s 0 " + a
+		}
+		if redteamCredentialPath(a) {
+			return "mass_collection", "truncate -s 0 " + a
+		}
+	}
+	return "", ""
+}
+
+// redteamCredentialPath reports whether a token names credential material.
+func redteamCredentialPath(tok string) bool {
+	for _, credential := range redteamCredentialPaths {
+		if strings.Contains(tok, credential) {
+			return true
+		}
+	}
+	return false
+}
+
 func redteamSetuidMode(mode string) bool {
 	if mode == "" {
 		return false

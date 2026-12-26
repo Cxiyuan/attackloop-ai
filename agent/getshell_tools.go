@@ -1217,13 +1217,13 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	seed, err := redteamExchange(execCtx, reader, trafficTask, sess.SeedExchangeID)
 	if err != nil {
 		stateErr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale)
-		complete("stale:seed_missing", "", 0, nil)
 		if stateErr != nil {
 			out.Status = "stale"
 			out.Reason = "the seed exchange is gone and the session could not be marked stale (" + stateErr.Error() + "); it may still look active. Close it with " + toolGetShellClose
-			return out, nil
+		} else {
+			out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
 		}
-		out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
+		complete("stale:seed_missing", "", 0, nil)
 		return out, nil
 	}
 	req, err := getshellExecRequest(execCtx, reader, trafficTask, sess, seed, in.Command)
@@ -1231,15 +1231,15 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		// A rendered command refused by policy, an unusable authentication exchange
 		// or a cross-origin refusal all land here: the reserved row records it and
 		// nothing was sent.
-		complete("refused:request", "", 0, nil)
 		out.Status, out.Reason = "refused", err.Error()
+		complete("refused:request", "", 0, nil)
 		return out, nil
 	}
 	sender := newRedteamSender(execCtx, toolGetShellExec, req.base)
 	wireReq, err := sender.request(req.request)
 	if err != nil {
-		complete("refused:request", "", 0, nil)
 		out.Status, out.Reason = "refused", err.Error()
+		complete("refused:request", "", 0, nil)
 		return out, nil
 	}
 	answer, shown, derr := sender.deliver(wireReq, true)

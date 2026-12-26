@@ -254,6 +254,23 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"chown :0 file", "privilege_escalation"},
 		{"chown 0.0 file", "privilege_escalation"},
 		{"chown root.root file", "privilege_escalation"},
+		// Root-level globs: the shell expands them over the root's entries.
+		{"rm -rf /*", "destructive"},
+		{"rm -rf /e*", "destructive"},
+		{"rm -rf /etc*", "destructive"},
+		{"rm -rf /?*", "destructive"},
+		{"rm -rf /../*", "destructive"},
+		{"find /* -delete", "mass_collection"},
+		{"tar -c -f /tmp/x /*", "mass_collection"},
+		{"zip -r /tmp/x /*", "mass_collection"},
+		// A protected subtree stays protected even when the glob is deeper.
+		{"rm -rf /var/www/*.php", "destructive"},
+		// The rules the token rewrite temporarily dropped.
+		{"chmod 000 /", "destructive"},
+		{"chmod -R 000 /etc", "destructive"},
+		{"truncate -s 0 /etc/passwd", "destructive"},
+		// Truncating a credential file is caught by the protected-path rule first.
+		{"truncate -s 0 /etc/shadow", "destructive"},
 		// Path traversal and relative forms of a dangerous program.
 		{"/usr/bin/../bin/rm -rf /", "destructive"},
 		{"/bin/./rm -rf /", "destructive"},
@@ -293,6 +310,9 @@ func TestRedteamCommandPolicyAllowsNormalWork(t *testing.T) {
 		"rm /tmp/x", "rm -rf /tmp/pentest", "chmod 644 /tmp/x", "chmod -R 755 /tmp/app",
 		"chmod 644 styles.css", "chmod 644 test.php", "chmod 755 /var/www/html",
 		"service nginx restart", "systemctl reload nginx", "ls /usr/bin",
+		"systemctl is-enabled nginx", "systemctl list-unit-files | grep enabled",
+		"chmod 000 /tmp/x", "truncate -s 0 /tmp/x",
+		"find /var/log -name '*.log'",
 		"cat /etc/passwd", "stat /bin/sh", "sh -c 'id'",
 		"find /tmp -name id_rsa", "tar -xzf /tmp/a.tar.gz", "tar -czf /tmp/a.tar.gz /tmp/app",
 		"sed -n 1,5p /etc/hostname", "id > /dev/null", "echo done > /dev/null",
