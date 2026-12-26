@@ -2026,7 +2026,7 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 // missing facts. A separator must never survive a missing part, because the operator
 // reads the note as one sentence and a dangling or doubled "; " reads as a bug in the
 // close, not as prose.
-func TestJoinNotePartsKeepsSeparatorsTidy(t *testing.T) {
+func TestRedteamJoinNotePartsKeepsSeparatorsTidy(t *testing.T) {
 	cases := []struct {
 		name  string
 		parts []string
