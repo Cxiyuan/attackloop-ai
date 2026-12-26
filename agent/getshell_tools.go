@@ -174,8 +174,27 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		}
 	}
 	if len(out.ExchangeIDs) > 0 {
-		if err := st.handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs); err != nil {
+		detached, cancel := redteamStateCtx()
+		err := st.handle.AppendRedteamSessionEvidence(detached, sess.ID, out.ExchangeIDs)
+		cancel()
+		if err != nil {
 			out.Warning = strings.TrimSpace(out.Warning + "; the session evidence list could not be updated: " + err.Error())
+		}
+	}
+	// The retire is decided BEFORE the state and the closing record are written, so the
+	// three cannot disagree: a held capability that survives a close is a failed
+	// teardown, not a closed session with a note.
+	if sess.CapabilityNodeID > 0 {
+		retireErr := error(nil)
+		if hook := redteamEvidenceHooks.RetireCapability; hook != nil {
+			retireErr = hook()
+		} else {
+			retireErr = st.store.SetNodeState(sess.CapabilityNodeID, factRetiredState)
+		}
+		if retireErr != nil {
+			cleaned = false
+			reason = "the held capability could not be retired: " + retireErr.Error()
+			slog.Error("[redteam] a held capability could not be retired", "session", sess.ID, "err", retireErr)
 		}
 	}
 	state := db.RedteamStateClosed
@@ -186,14 +205,17 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		"kind": sess.Kind, "cleaned": cleaned, "reason": reason,
 		"previous": json.RawMessage(defaultJSONObject(sess.Cleanup)),
 	})
-	// One place for the state write, so the injected failure and the real one are
-	// reported identically.
+	// The state write is the one write that decides what the row says, so it runs on a
+	// detached context: a request that already timed out must still settle the session.
+	// The injected failure and the real one are reported identically.
 	var stateErr error
 	if hook := redteamEvidenceHooks.StateWrite; hook != nil {
 		stateErr = hook()
 	}
 	if stateErr == nil {
-		stateErr = st.handle.SetRedteamSessionState(ctx, sess.ID, state, payload)
+		detached, cancel := redteamStateCtx()
+		stateErr = st.handle.SetRedteamSessionState(detached, sess.ID, state, payload)
+		cancel()
 	}
 	if stateErr != nil {
 		// The state write failed, so nothing below can describe a settled session.
@@ -212,24 +234,8 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		return out
 	}
 	out.State, out.Cleaned, out.Reason = state, cleaned, reason
-	warning, fatal := st.writeClosingFacts(ctx, sess, out)
-	if warning != "" {
+	if warning := st.writeClosingFacts(ctx, sess, out); warning != "" {
 		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
-	}
-	if fatal != "" {
-		// The session cannot be called cleanly closed while a held capability is left
-		// in the graph: record it as a failed teardown with the reason.
-		out.State, out.Cleaned = db.RedteamStateCleanupFailed, false
-		out.Reason = fatal
-		out.Warning = strings.TrimSpace(out.Warning + "; " + fatal)
-		failedPayload, _ := json.Marshal(map[string]any{
-			"kind": sess.Kind, "cleaned": false, "reason": fatal,
-			"previous": json.RawMessage(defaultJSONObject(sess.Cleanup)),
-		})
-		if err := st.handle.SetRedteamSessionState(ctx, sess.ID, db.RedteamStateCleanupFailed, failedPayload); err != nil {
-			out.Warning = strings.TrimSpace(out.Warning + "; the state could not be updated: " + err.Error())
-		}
-		slog.Error("[redteam] a held capability could not be retired", "session", sess.ID, "err", fatal)
 	}
 	if warning := st.writeAudit(ctx, sess, out, doCleanup); warning != "" {
 		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
@@ -245,12 +251,11 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 
 // writeClosingFacts appends the closing foothold fact and the closed capability
 // fact. History is never rewritten.
-// writeClosingFacts writes the closing record. It returns a warning for what could
-// not be recorded and a fatal reason for a held capability that could not be
-// retired: leaving one behind is an incomplete teardown, not a note.
-func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.RedteamSession, out redteamSettlement) (warning, fatal string) {
+// writeClosingFacts writes the closing record. The held capability has already been
+// retired by settle, so this is only a record: what cannot be written is a warning.
+func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.RedteamSession, out redteamSettlement) string {
 	if st.store == nil {
-		return "no exploration graph is available, so no closing fact was written", ""
+		return "no exploration graph is available, so no closing fact was written"
 	}
 	var warnings []string
 	evidence := append(append([]string{}, sess.EvidenceIDs...), out.ExchangeIDs...)
@@ -280,25 +285,14 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 	if sess.CapabilityNodeID > 0 {
 		capPayload["replaces"] = sess.CapabilityNodeID
 	}
-	if _, err := st.store.AddNode(db.KindFact, capPayload, 0, "confirmed", st.origin, nil); err != nil {
+	if hook := redteamEvidenceHooks.ClosingCapabilityNode; hook != nil {
+		if err := hook(); err != nil {
+			warnings = append(warnings, "the closed capability fact could not be written: "+err.Error())
+		}
+	} else if _, err := st.store.AddNode(db.KindFact, capPayload, 0, "confirmed", st.origin, nil); err != nil {
 		warnings = append(warnings, "the closed capability fact could not be written: "+err.Error())
-	} else if sess.CapabilityNodeID > 0 {
-		// Retire the held capability itself: a closed session must stop looking like
-		// a held power to the goal gate, the chain perceptor and the overview.
-		retireErr := error(nil)
-		if hook := redteamEvidenceHooks.RetireCapability; hook != nil {
-			retireErr = hook()
-		} else {
-			retireErr = st.store.SetNodeState(sess.CapabilityNodeID, factRetiredState)
-		}
-		if retireErr != nil {
-			fatal = "the held capability could not be retired: " + retireErr.Error()
-		}
 	}
-	if warning == "" && len(warnings) > 0 {
-		warning = strings.Join(warnings, "; ")
-	}
-	return warning, fatal
+	return strings.Join(warnings, "; ")
 }
 
 // writeAudit appends the cleanup and close rows, so the table always explains
@@ -935,6 +929,8 @@ var redteamEvidenceHooks struct {
 	SettleAudit func() error
 	// RetireCapability fails the state change that retires a held capability.
 	RetireCapability func() error
+	// ClosingCapabilityNode fails the closing capability fact written by the settlement.
+	ClosingCapabilityNode func() error
 }
 
 // redteamStateCtx is the context for a session state write. It is detached from

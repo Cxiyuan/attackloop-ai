@@ -203,7 +203,12 @@ func redteamCommandRefusal(command string) (category, reason string) {
 			return shape.category, "the command matches " + shape.why + " (" + shape.marker + ")"
 		}
 	}
-	tokens := redteamExpandBraceTokens(strings.Fields(normalized))
+	tokens, ok := redteamExpandBraceTokens(strings.Fields(normalized))
+	if !ok {
+		// Fail closed: a command whose brace expansion is too large to decide safely is
+		// refused rather than sent unexpanded.
+		return "complex", "the command expands into too many brace alternatives to be decided safely"
+	}
 	for i := range tokens {
 		if category, reason := redteamTokenRefusal(tokens, i); category != "" {
 			return category, reason
@@ -347,8 +352,14 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 			}
 		}
 	case "init", "telinit":
-		// The run level is an ordinary argument that may sit before or after `-t N`.
-		for _, a := range args {
+		// The run level is an ordinary argument that may sit before or after `-t N`;
+		// the timeout's own value is not a run level.
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "-t" || a == "--timeout" {
+				i++
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				continue
 			}
@@ -443,14 +454,20 @@ func redteamMatchProgramName(base string) string {
 			return name
 		}
 	}
-	// `mkfs.ex?` may not match a name in the list but still expands to a formatter.
-	if prefix := base; prefix != "" {
-		if i := strings.IndexAny(prefix, "*?["); i >= 0 {
-			prefix = prefix[:i]
-		}
-		if strings.HasPrefix(prefix, "mkfs") {
-			return "mkfs"
-		}
+	// A globbed name may not match a listed one: `mkfs.ext?` expands to a formatter and
+	// `python3.1?` to a versioned interpreter, so the literal prefix decides.
+	prefix := base
+	if i := strings.IndexAny(prefix, "*?["); i >= 0 {
+		prefix = prefix[:i]
+	}
+	if prefix == "" {
+		return ""
+	}
+	if strings.HasPrefix(prefix, "mkfs") {
+		return "mkfs"
+	}
+	if redteamInterpreter(prefix) {
+		return prefix
 	}
 	return ""
 }
@@ -631,7 +648,12 @@ func redteamProtectedPath(arg string) bool {
 	if redteamIsCriticalFile(arg) {
 		return true
 	}
-	for _, candidate := range redteamBraceExpansions(arg) {
+	candidates, ok := redteamBraceExpansions(arg)
+	if !ok {
+		// Too many alternatives to enumerate: refuse rather than guess.
+		return true
+	}
+	for _, candidate := range candidates {
 		cleaned := path.Clean(candidate)
 		if !strings.HasPrefix(cleaned, "/") {
 			continue
@@ -665,29 +687,104 @@ func redteamGlobMatchesProtected(pattern string) bool {
 	return false
 }
 
-// redteamBraceExpansions expands a simple {a,b} group into its alternatives (at
-// most 8); a pattern without braces is returned as is.
-func redteamBraceExpansions(pattern string) []string {
+// redteamBraceExpansionLimit bounds one pattern's alternatives. Exceeding it is
+// reported instead of dropping members: a dropped member is a bypass
+// (`/{tmp,a,b,c,d,e,f,g,etc}` would hide `/etc`).
+const redteamBraceExpansionLimit = 1024
+
+// redteamBraceExpansions expands a simple {a,b} group into its alternatives. The
+// second result is false when the pattern has more alternatives than the limit, and
+// every caller then fails closed.
+func redteamBraceExpansions(pattern string) ([]string, bool) {
+	return redteamBraceExpand(pattern, 0)
+}
+
+func redteamBraceExpand(pattern string, depth int) ([]string, bool) {
+	if depth > 16 {
+		return nil, false
+	}
 	open := strings.IndexByte(pattern, '{')
 	if open < 0 {
-		return []string{pattern}
-	}
-	close := strings.IndexByte(pattern[open:], '}')
-	if close < 0 {
-		return []string{pattern}
-	}
-	close += open
-	prefix, suffix := pattern[:open], pattern[close+1:]
-	out := make([]string, 0, 8)
-	for _, member := range strings.Split(pattern[open+1:close], ",") {
-		if len(out) >= 8 {
-			break
+		if strings.ContainsRune(pattern, '}') {
+			// An unbalanced group cannot be expanded safely.
+			return nil, false
 		}
-		for _, tail := range redteamBraceExpansions(suffix) {
-			out = append(out, prefix+member+tail)
+		return []string{pattern}, true
+	}
+	close, ok := redteamMatchingBrace(pattern, open)
+	if !ok {
+		return nil, false
+	}
+	prefix, body, suffix := pattern[:open], pattern[open+1:close], pattern[close+1:]
+	members, ok := redteamSplitBraceMembers(body)
+	if !ok {
+		return nil, false
+	}
+	tails, ok := redteamBraceExpand(suffix, depth+1)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, 4)
+	for _, member := range members {
+		// A member may itself be a group: {r,{m,x}}m expands to rm, mm and xm.
+		heads, ok := redteamBraceExpand(member, depth+1)
+		if !ok {
+			return nil, false
+		}
+		for _, head := range heads {
+			for _, tail := range tails {
+				if len(out) >= redteamBraceExpansionLimit {
+					return nil, false
+				}
+				out = append(out, prefix+head+tail)
+			}
 		}
 	}
-	return out
+	return out, true
+}
+
+// redteamMatchingBrace returns the index of the brace closing the one at open.
+func redteamMatchingBrace(pattern string, open int) (int, bool) {
+	depth := 0
+	for i := open; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// redteamSplitBraceMembers splits a group body on its top-level commas.
+func redteamSplitBraceMembers(body string) ([]string, bool) {
+	depth := 0
+	start := 0
+	out := make([]string, 0, 4)
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, body[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, false
+	}
+	return append(out, body[start:]), true
 }
 
 func redteamIsBlockDevice(arg string) bool {
@@ -713,7 +810,11 @@ func redteamIsCriticalFile(arg string) bool {
 	if arg == "" {
 		return false
 	}
-	for _, candidate := range redteamBraceExpansions(arg) {
+	candidates, ok := redteamBraceExpansions(arg)
+	if !ok {
+		return true
+	}
+	for _, candidate := range candidates {
 		cleaned := path.Clean(candidate)
 		for _, file := range redteamCriticalFiles {
 			if cleaned == file || strings.HasPrefix(cleaned, file+"/") {
@@ -1235,7 +1336,7 @@ func redteamNormalizeCommand(command string) string {
 // redteamExpandBraceTokens expands brace groups so each candidate is a word of its
 // own: `{rm,-rf,/}` becomes three words, `{r,e}m` becomes `rm` and `em`, and
 // `/bin/{rm,foo}` becomes `/bin/rm` and `/bin/foo`.
-func redteamExpandBraceTokens(tokens []string) []string {
+func redteamExpandBraceTokens(tokens []string) ([]string, bool) {
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
 		if !strings.Contains(tok, "{") || !strings.Contains(tok, ",") {
@@ -1243,8 +1344,12 @@ func redteamExpandBraceTokens(tokens []string) []string {
 			continue
 		}
 		// redteamBraceExpansions expands every group, so {r,e}{m,x} yields all four
-		// candidates instead of only the first group.
-		candidates := redteamBraceExpansions(tok)
+		// candidates instead of only the first group. A pattern over the limit is
+		// reported, never silently dropped.
+		candidates, ok := redteamBraceExpansions(tok)
+		if !ok {
+			return nil, false
+		}
 		if len(candidates) <= 1 {
 			out = append(out, tok)
 			continue
@@ -1259,11 +1364,11 @@ func redteamExpandBraceTokens(tokens []string) []string {
 		} else {
 			out = append(out, candidates...)
 		}
-		if len(out) > 512 {
-			return tokens
+		if len(out) > redteamBraceExpansionLimit {
+			return nil, false
 		}
 	}
-	return out
+	return out, true
 }
 
 // redteamIsVarStart reports whether a byte starts a variable name.

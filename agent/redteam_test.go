@@ -380,6 +380,8 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"tar --absolute-names -cf /tmp/x /", "mass_collection"},
 		// P1-10: the run level after a timeout.
 		{"telinit -t 5 0", "destructive"},
+		// The run level after the timeout is still a run level.
+		{"telinit -t 6 s", "destructive"},
 		{"telinit 0", "destructive"},
 		// P1-11: device-mapper entry points.
 		{"dd of=/dev/mapper/vg-root", "destructive"},
@@ -411,6 +413,26 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"telinit 0 -t 5", "destructive"},
 		{"cp /dev/null /etc/passw{d,e}", "destructive"},
 		{"cp /dev/null /etc/{passwd,foo}", "destructive"},
+		// QA-A: a brace group larger than the expansion cap must not silently drop
+		// members (the 9th member here is /etc).
+		{"rm -rf /{tmp,a,b,c,d,e,f,g,etc}", "destructive"},
+		{"cp /dev/null /{tmp,a,b,c,d,e,f,g,etc/passwd}", "destructive"},
+		// A brace member that is itself a glob.
+		{"rm -rf /{d,?}", "destructive"},
+		{"cp /dev/null /etc/passw{d,?}", "destructive"},
+		// QA-B: an expansion too large to decide fails closed instead of falling back
+		// to the unexpanded text.
+		{strings.Repeat("{r,e}", 11) + "m -rf /", "complex"},
+		// QA-6: globbed formatter and interpreter names, including a version.
+		{"/sbin/mkfs.ext? /dev/sda", "destructive"},
+		{"/usr/bin/python? -m http.server", "outbound"},
+		{"/usr/bin/python3.1? -m http.server", "outbound"},
+		// QA blocker: a nested brace group is expanded, not truncated at its first }.
+		{"{r,{m,x}}m -rf /", "destructive"},
+		{"{r,{m,x}}{,x}m -rf /", "destructive"},
+		// QA-8: the run level on either side of the timeout.
+		{"telinit 0 -t 5", "destructive"},
+		{"telinit -t 5 0", "destructive"},
 		// m1: `preset-all` is persistence; `status enable` names a service and is not.
 		{"systemctl preset-all", "persistence"},
 		// Shape checks.
@@ -453,7 +475,8 @@ func TestRedteamCommandPolicyAllowsNormalWork(t *testing.T) {
 		"truncate -s 0 /tmp/x", "truncate -s 100 /etc/hostname",
 		"rm /etc/hostname? ", "sed -i 's/a/b/' /tmp/x", "sed -n 1p /etc/passwd",
 		"base64 -d /tmp/x", "tar -xzf /tmp/a.tar.gz", "tar -czf /tmp/a.tar.gz /tmp/app",
-		"telinit 3", "systemctl status enable", "service enable status",
+		"telinit 3", "telinit -t 6 3", "systemctl status enable",
+		"service enable status", "cp /dev/null /tmp/x", "cat /etc/passw?",
 	} {
 		if category, reason := redteamCommandRefusal(command); category != "" {
 			t.Errorf("%q was refused as %s: %s", command, category, reason)

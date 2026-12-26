@@ -719,6 +719,28 @@ func liveHeldCapabilities(t *testing.T, store *db.ExplorationStore) []int64 {
 	return out
 }
 
+// A capability link that updates no row (a session that is gone) must fail, not
+// report success: the close path relies on the link being persisted.
+func TestRedteamCapabilityLinkRequiresTheRow(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	if err := handle.SetRedteamSessionCapability(context.Background(), 999999999, 42); err == nil {
+		t.Fatal("a capability link for a missing session reported success")
+	}
+	sess := dbSession(store, redteamTaskID(store), db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	id, err := handle.CreateRedteamSession(context.Background(), sess)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := handle.SetRedteamSessionCapability(context.Background(), id, 42); err != nil {
+		t.Fatalf("link an existing session: %v", err)
+	}
+	back, err := handle.GetRedteamSession(context.Background(), id)
+	if err != nil || back.CapabilityNodeID != 42 {
+		t.Fatalf("capability link = %v, %v", back, err)
+	}
+}
+
 type actoolResultView struct {
 	SessionID int64  `json:"session_id"`
 	Verified  bool   `json:"verified"`
@@ -1736,6 +1758,60 @@ func TestGetShellCloseRetiresTheHeldCapability(t *testing.T) {
 		return
 	}
 	t.Fatal("redteamFootholdOverview does not list the session")
+}
+
+// The closing fact is a record, not a precondition: a held capability that is still
+// live after a close is a lie, so the retire happens even when the closing fact could
+// not be written.
+func TestGetShellCloseRetiresEvenWhenTheClosingFactFails(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
+		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
+		"template": "127.0.0.1; {{CMD}}",
+	})
+	if opened.IsError {
+		t.Fatalf("open failed: %s", opened.Flatten())
+	}
+	var out struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(opened.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(liveHeldCapabilities(t, store)) != 1 {
+		t.Fatal("the open did not record a held capability")
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.ClosingCapabilityNode = func() error {
+		return errors.New("injected closing fact failure")
+	}
+
+	closing := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": out.SessionID})
+	if closing.IsError {
+		t.Fatalf("close failed: %s", closing.Flatten())
+	}
+	var closed struct {
+		State string `json:"state"`
+		Note  string `json:"note"`
+	}
+	if err := json.Unmarshal([]byte(closing.Flatten()), &closed); err != nil {
+		t.Fatalf("close output: %v %q", err, closing.Flatten())
+	}
+	if closed.State != db.RedteamStateClosed {
+		t.Fatalf("state = %q, want closed", closed.State)
+	}
+	if !strings.Contains(closed.Note, "closed capability fact could not be written") {
+		t.Fatalf("the incomplete record is not reported: %q", closed.Note)
+	}
+	if got := liveHeldCapabilities(t, store); len(got) != 0 {
+		t.Fatalf("the held capability survived a close whose closing fact failed: %v", got)
+	}
 }
 
 // P1-7: a held capability that cannot be retired turns the close into a failed
