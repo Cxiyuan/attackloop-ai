@@ -195,7 +195,7 @@ func TestSwitchOffThroughSettingsSettlesSessions(t *testing.T) {
 
 // M5: when the settlement budget runs out, the residue must reach the operator log
 // and the session table, not only the process log.
-func TestSettleTimeoutResidueReachesTheOperatorLog(t *testing.T) {
+func TestRedteamSettleTimeoutResidueReachesTheOperatorLog(t *testing.T) {
 	s, task, _, _ := newArchiveSandboxFixture(t)
 	s.sandboxClient = &recordingSandboxClient{}
 	s.engine.SetSandbox(s.sandboxClient, sandbox.ModeRequired, "")
