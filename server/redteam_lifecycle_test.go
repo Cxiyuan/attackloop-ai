@@ -192,3 +192,45 @@ func TestSwitchOffThroughSettingsSettlesSessions(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+// M5: when the settlement budget runs out, the residue must reach the operator log
+// and the session table, not only the process log.
+func TestSettleTimeoutResidueReachesTheOperatorLog(t *testing.T) {
+	s, task, _, _ := newArchiveSandboxFixture(t)
+	s.sandboxClient = &recordingSandboxClient{}
+	s.engine.SetSandbox(s.sandboxClient, sandbox.ModeRequired, "")
+	for i := 0; i < 2; i++ {
+		if _, err := s.m.pg.CreateRedteamSession(context.Background(),
+			redteamLifecycleSession(task.ID, task.ExpID, db.RedteamKindWebshellHTTP)); err != nil {
+			t.Fatalf("create webshell session %d: %v", i, err)
+		}
+	}
+	before := redteamSettleBudget
+	redteamSettleBudget = time.Nanosecond
+	t.Cleanup(func() { redteamSettleBudget = before })
+
+	s.redteamSettleTaskBeforeRemoval(context.Background(), task.ID)
+
+	var n int
+	if err := s.m.pg.QueryRow(
+		`SELECT count(*) FROM server_logs WHERE tag='redteam' AND text LIKE '%getshell residue%' AND text LIKE '%ran out of time%'`).Scan(&n); err != nil {
+		t.Fatalf("count log lines: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("the settle-timeout residue never reached the operator log")
+	}
+	sessions, err := s.m.pg.RedteamSessionsByTask(context.Background(), task.ID, []string{db.RedteamStateCleanupFailed}, 10)
+	if err != nil {
+		t.Fatalf("read sessions: %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("cleanup_failed sessions = %d, want 2", len(sessions))
+	}
+	active, err := s.m.pg.RedteamSessionsByTask(context.Background(), task.ID, []string{db.RedteamStateActive}, 10)
+	if err != nil {
+		t.Fatalf("read sessions: %v", err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("%d sessions were left active after a timed-out settlement", len(active))
+	}
+}

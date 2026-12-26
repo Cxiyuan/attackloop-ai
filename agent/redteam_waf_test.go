@@ -684,7 +684,7 @@ func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 	// The promise is a bound on the wall clock, not an exact cut-off instant. A
 	// request already on the wire may finish after the deadline (the per-request
 	// timeout is 15s), so the slack covers at most one in-flight answer.
-	if elapsed > wafBypassTimeout+2*time.Second {
+	if elapsed > wafBypassTimeout+time.Second {
 		t.Fatalf("the call took %v, the budget was %v", elapsed, wafBypassTimeout)
 	}
 	if elapsed < wafBypassTimeout/2 {

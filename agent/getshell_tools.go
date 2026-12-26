@@ -212,7 +212,9 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		return out
 	}
 	out.State, out.Cleaned, out.Reason = state, cleaned, reason
-	out.Warning = st.writeClosingFacts(ctx, sess, out)
+	if warning := st.writeClosingFacts(ctx, sess, out); warning != "" {
+		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+	}
 	if warning := st.writeAudit(ctx, sess, out, doCleanup); warning != "" {
 		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
 	}
@@ -989,9 +991,13 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
 		return fmt.Errorf("the session is open but the capability link could not be stored: %w", err)
 	}
-	_ = t.ts.Link(footholdID, db.RelDerivedFrom, capID)
+	if err := t.ts.Link(footholdID, db.RelDerivedFrom, capID); err != nil {
+		return fmt.Errorf("the foothold could not be linked to the capability: %w", err)
+	}
 	if intent > 0 {
-		_ = t.ts.Link(intent, db.RelYields, capID)
+		if err := t.ts.Link(intent, db.RelYields, capID); err != nil {
+			return fmt.Errorf("the capability could not be linked to the intent: %w", err)
+		}
 	}
 	if redteamEvidenceHooks.AuditRow != nil {
 		if err := redteamEvidenceHooks.AuditRow(); err != nil {
@@ -1300,8 +1306,12 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	if renewed.After(sess.ExpiresAt) {
 		renewed = sess.ExpiresAt
 	}
-	_ = handle.TouchRedteamSession(ctx, sess.ID, now, renewed)
-	_ = handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs)
+	if err := handle.TouchRedteamSession(ctx, sess.ID, now, renewed); err != nil {
+		out.Reason = strings.TrimSpace(out.Reason + "; the session's last-used time could not be updated: " + err.Error())
+	}
+	if err := handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs); err != nil {
+		out.Reason = strings.TrimSpace(out.Reason + "; the session evidence list could not be updated: " + err.Error())
+	}
 	complete(out.Status, redteamHashHex([]byte(out.Output)), out.OutputBytes, out.ExchangeIDs)
 	return out, nil
 }
@@ -1309,10 +1319,13 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 // auditExecRefusal records a refused or failed execution without storing the
 // command text.
 func auditExecRefusal(ctx context.Context, handle *db.DB, sess *db.RedteamSession, command, status string) string {
-	ctx, cancel := redteamStateCtx()
+	// The run attribution has to be read before the detached context replaces ctx,
+	// which carries no RunInfo.
+	intent := redteamIntent(ctx)
+	stateCtx, cancel := redteamStateCtx()
 	defer cancel()
-	if _, err := handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
-		SessionID: sess.ID, TaskID: sess.TaskID, IntentID: redteamIntent(ctx),
+	if _, err := handle.AddRedteamSessionAction(stateCtx, db.RedteamSessionAction{
+		SessionID: sess.ID, TaskID: sess.TaskID, IntentID: intent,
 		Action: db.RedteamActionExec, CommandSHA256: redteamHashHex([]byte(command)),
 		CommandLen: len(command), Status: status,
 	}); err != nil {

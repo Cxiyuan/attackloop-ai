@@ -621,7 +621,11 @@ WHERE id=$1`, actionID, status, outputHash, outputLen, joinRedteamEvidence(excha
 	if err != nil {
 		return err
 	}
-	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return rerr
+	}
+	if n == 0 {
 		// The reservation is gone (deleted session, or a reaper took it): the caller
 		// has to know that this execution is not audited.
 		return sql.ErrNoRows

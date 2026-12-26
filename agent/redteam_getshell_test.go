@@ -1647,4 +1647,25 @@ func TestRedteamSettleTaskReportsWarningsAndTimeouts(t *testing.T) {
 	if len(sessions) != 0 {
 		t.Fatalf("%d sessions were left silently active", len(sessions))
 	}
+	// They are not merely off the active list: each one records why it was not
+	// settled, so the operator can see it in the table as well as in the log.
+	sessions, err = store.RedteamSessions(context.Background(), []string{db.RedteamStateCleanupFailed}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("cleanup_failed sessions = %d, want 2", len(sessions))
+	}
+	for _, sess := range sessions {
+		var payload struct {
+			Cleaned bool   `json:"cleaned"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.Unmarshal(defaultJSONObject(sess.Cleanup), &payload); err != nil {
+			t.Fatalf("cleanup payload: %v", err)
+		}
+		if payload.Cleaned || !strings.Contains(payload.Reason, "ran out of time") {
+			t.Fatalf("session %d cleanup payload = %+v", sess.ID, payload)
+		}
+	}
 }

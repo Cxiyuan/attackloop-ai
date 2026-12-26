@@ -212,6 +212,10 @@ func (s *Server) redteamSettleTaskBeforeRemoval(ctx context.Context, taskID stri
 	_, _, _ = s.redteamSettleTask(ctx, taskID, true)
 }
 
+// redteamSettleBudget bounds one task's settlement. A variable so a test can
+// shorten it instead of waiting ten seconds.
+var redteamSettleBudget = 10 * time.Second
+
 // redteamSettleTask settles every active session of one task and reports the
 // counts. It never depends on the exploitation switch: a session that exists is
 // state on the target.
@@ -231,12 +235,16 @@ func (s *Server) redteamSettleTask(parent context.Context, taskID string, before
 	if s.m.traffic != nil {
 		rec = s.m.traffic
 	}
-	closed, failed, note = agent.RedteamSettleTask(ctx, s.m.pg, rec, taskID, 10*time.Second)
+	closed, failed, note = agent.RedteamSettleTask(ctx, s.m.pg, rec, taskID, redteamSettleBudget)
 	if failed == 0 && note == "" {
 		return closed, failed, ""
 	}
 	slog.Warn("[redteam] task session settlement incomplete", "task", taskID, "closed", closed, "failed", failed, "before_removal", beforeRemoval, "note", note)
-	s.redteamOperatorLog(ctx, fmt.Sprintf("task %s: %s", taskID, note))
+	// The settlement budget is spent by now, so the operator-visible line gets its own
+	// short context: a residue that only reaches the process log is not visible.
+	logCtx, cancelLog := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelLog()
+	s.redteamOperatorLog(logCtx, fmt.Sprintf("task %s: %s", taskID, note))
 	return closed, failed, note
 }
 

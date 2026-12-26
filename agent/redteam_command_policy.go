@@ -3,24 +3,31 @@ package agent
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
 
 // The command policy is a safety policy for an authorised engagement, not a
-// sandbox: it exists so an agent cannot accidentally destroy a target, escalate
-// on it or leave persistence behind. There is no allow_dangerous escape hatch.
+// sandbox: it exists so an agent cannot accidentally destroy a target, escalate on
+// it or leave persistence behind. There is no allow_dangerous escape hatch.
 //
 // It does not decide on a literal substring of the raw command. The command is
-// first normalised into the form a shell would eventually execute — escapes
-// decoded, ANSI-C quoting decoded, $IFS expanded, command substitution and
-// backticks inlined, brace expansion flattened, quotes and grouping characters
-// turned into separators — and then EVERY token position is examined as a
-// possible program. That is what makes `env -i rm -rf /`, `timeout 5 rm -rf /`,
-// `$(rm -rf /)`, `{rm,-rf,/}`, `$'\x72\x6d' -rf /` and
+// first normalised into the form a shell would eventually execute — escapes and
+// line continuations joined, ANSI-C quoting decoded (including \u and NUL), $IFS
+// expanded, command substitution and backticks inlined, brace groups expanded,
+// quotes dropped — and then EVERY token position is examined as a possible
+// program. That is what makes `env -i rm -rf /`, `timeout 5 rm -rf /`,
+// `r$()m -rf /`, `$'\x72\x6d' -rf /` and
 // `python3 -c 'import os;os.system("rm -rf /")'` all fail: the dangerous program
 // still appears as a token, and it is decided with its own flags and targets.
+//
+// Numeric arguments are parsed as numbers (octal modes, zero sizes with units,
+// numeric owners with leading zeros) and path arguments are matched as globs, so
+// `chmod 04755`, `truncate -s 0K`, `chown 00:00` and `rm -rf /et[c]` are not
+// escapes. Case is preserved: `-R` and `-r` are different flags, and `tar -P` is
+// not `tar -p`.
 //
 // The policy errs towards refusing. A false positive costs a retry through
 // ask_operator; a false negative destroys the client's target.
@@ -39,10 +46,10 @@ var redteamPrivilegedPrograms = map[string]string{
 var redteamDestructivePrograms = map[string]string{
 	"shutdown": "shuts the host down", "reboot": "reboots the host",
 	"halt": "halts the host", "poweroff": "powers the host off",
-	"wipefs": "wipes a filesystem signature", "blkdiscard": "discards a block device",
-	"mke2fs": "creates a filesystem on a device", "mkswap": "formats a swap device",
-	"fdisk": "repartitions a device", "sgdisk": "repartitions a device",
-	"parted": "repartitions a device",
+	"kexec": "kexec replaces the running kernel", "wipefs": "wipes a filesystem signature",
+	"blkdiscard": "discards a block device", "mke2fs": "creates a filesystem on a device",
+	"mkswap": "formats a swap device", "fdisk": "repartitions a device",
+	"sgdisk": "repartitions a device", "parted": "repartitions a device",
 }
 
 // redteamPersistencePrograms make a foothold durable.
@@ -83,7 +90,16 @@ var redteamShellPrograms = map[string]bool{
 // redteamProtectedRoots are the paths whose recursive deletion is destructive.
 var redteamProtectedRoots = []string{
 	"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc",
-	"/dev", "/var", "/opt", "/srv", "/root",
+	"/dev", "/var", "/opt", "/srv", "/root", "/home",
+}
+
+// redteamCriticalFiles are the files whose corruption takes the target over or
+// locks the operator out; writing them is destructive whatever the program.
+var redteamCriticalFiles = []string{
+	"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers",
+	"/etc/ssh/sshd_config", "/etc/ld.so.preload", "/etc/pam.d", "/etc/crontab",
+	"/etc/hosts", "/etc/resolv.conf", "/etc/fstab", "/etc/nsswitch.conf",
+	"/root/.ssh/authorized_keys", "/root/.ssh/id_rsa", "/etc/systemd",
 }
 
 // redteamCredentialPaths are the files that hold credential material.
@@ -106,35 +122,6 @@ var redteamBinDirs = map[string]bool{
 	"/usr/local/bin": true, "/usr/local/sbin": true,
 }
 
-// redteamProgramCandidate reports whether a token names a program that can run. A
-// path argument such as /etc/passwd is data, not a command; /usr/bin/passwd is a
-// command.
-func redteamProgramCandidate(tok string) (string, bool) {
-	// The path is resolved the way the kernel would before deciding whether this is a
-	// program: /usr/bin/../bin/rm and /bin/./rm are both rm, and sub/../rm is a
-	// relative rm.
-	cleaned := path.Clean(tok)
-	if !strings.Contains(cleaned, "/") {
-		return cleaned, cleaned != "" && cleaned != "."
-	}
-	base := path.Base(cleaned)
-	dir := path.Dir(cleaned)
-	if redteamBinDirs[dir] {
-		return base, true
-	}
-	if strings.HasPrefix(cleaned, "./") || strings.HasPrefix(cleaned, "../") {
-		return base, true
-	}
-	// A home-relative or traversal path to a dangerous program is still that program.
-	if !redteamDangerousProgramName(base) {
-		return "", false
-	}
-	if strings.HasPrefix(cleaned, "~/") || strings.Contains(tok, "..") {
-		return base, true
-	}
-	return "", false
-}
-
 // redteamSwitchPrograms are decided by a dedicated rule rather than a table entry.
 // They are still "dangerous names", so a home-relative or traversal path to one is
 // treated as that program.
@@ -142,38 +129,24 @@ var redteamSwitchPrograms = map[string]bool{
 	"rm": true, "dd": true, "chmod": true, "chown": true, "chgrp": true,
 	"install": true, "find": true, "tar": true, "zip": true, "base64": true,
 	"xxd": true, "openssl": true, "systemctl": true, "service": true, "init": true,
+	"telinit": true,
 }
 
-// redteamDangerousProgramName reports whether a base name is one the policy refuses.
-func redteamDangerousProgramName(base string) bool {
-	if _, ok := redteamPrivilegedPrograms[base]; ok {
-		return true
-	}
-	if _, ok := redteamDestructivePrograms[base]; ok {
-		return true
-	}
-	if _, ok := redteamPersistencePrograms[base]; ok {
-		return true
-	}
-	if _, ok := redteamOutboundPrograms[base]; ok {
-		return true
-	}
-	if _, ok := redteamMassPrograms[base]; ok {
-		return true
-	}
-	if redteamShellPrograms[base] || redteamSwitchPrograms[base] {
-		return true
-	}
-	return strings.HasPrefix(base, "mkfs")
+// redteamValueFlags are flags whose value is data, not a command.
+var redteamValueFlags = map[string]bool{
+	"-name": true, "-iname": true, "-path": true, "-ipath": true, "-wholename": true,
+	"-type": true, "-user": true, "-group": true, "-perm": true, "-size": true,
+	"-newer": true, "-mtime": true, "-atime": true, "-ctime": true, "-regex": true,
+	"-iregex": true, "-maxdepth": true, "-mindepth": true, "-printf": true,
+	"-o": true, "-owner": true, "-label": true, "-d": true, "-N": true,
 }
 
-// redteamWriterPrograms write to their destination argument, so a raw block
-// device among their arguments is being overwritten.
+// redteamWriterPrograms write to their destination argument, so a raw block device
+// or a critical file among their arguments is being destroyed.
 var redteamWriterPrograms = map[string]bool{
 	"cp": true, "mv": true, "tee": true, "dd": true, "install": true,
 	"shred": true, "truncate": true, "fallocate": true, "pv": true,
-	"rsync": true, "ln": true, "cat": true, "zcat": true, "gzip": true,
-	"gunzip": true, "split": true, "sed": true, "tail": true,
+	"rsync": true, "ln": true,
 }
 
 // redteamBlockDevice prefixes name a raw device whose overwrite destroys data.
@@ -192,7 +165,7 @@ func redteamCommandRefusal(command string) (category, reason string) {
 		return "too_long", fmt.Sprintf("the command is longer than %d bytes", db.MaxRedteamCommandBytes)
 	}
 	// Shapes are matched on a lightly normalised copy: the full normalisation turns
-	// the grouping characters into spaces, which would destroy the very shape.
+	// the grouping characters into separators, which would destroy the very shape.
 	light := strings.ToLower(strings.Join(strings.Fields(command), " "))
 	for _, shape := range []struct {
 		marker, category, why string
@@ -230,27 +203,41 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 	if tok == "" {
 		return "", ""
 	}
-	// A redirect glued to its target (">/dev/sda", "2>/dev/nvme0n1").
-	if target := redteamRedirectTarget(tok); target != "" && redteamIsBlockDevice(target) {
-		return "destructive", "the command writes to a raw block device (" + target + ")"
+	low := strings.ToLower(tok)
+	// A redirect: glued to its target (">/dev/sda") or a bare operator followed by
+	// one. Writing a raw block device or a critical file is destructive.
+	if redteamIsRedirectOperator(tok) {
+		if i+1 < len(tokens) {
+			if target := tokens[i+1]; redteamIsBlockDevice(target) {
+				return "destructive", "the command writes to a raw block device (" + target + ")"
+			} else if redteamIsCriticalFile(target) {
+				return "destructive", "the command overwrites " + target
+			}
+		}
+		return "", ""
+	}
+	if target := redteamRedirectTarget(tok); target != "" {
+		if redteamIsBlockDevice(target) {
+			return "destructive", "the command writes to a raw block device (" + target + ")"
+		}
+		if redteamIsCriticalFile(target) {
+			return "destructive", "the command overwrites " + target
+		}
 	}
 	for _, marker := range redteamPersistencePaths {
-		if strings.Contains(tok, marker) {
+		if strings.Contains(low, marker) {
 			return "persistence", "the command writes a durable foothold (" + marker + ")"
 		}
 	}
 	// Credential material is read through a path; a bare pattern such as
 	// `find /tmp -name id_rsa` is not a read.
-	if strings.Contains(tok, "/") {
-		for _, credential := range redteamCredentialPaths {
-			if strings.Contains(tok, credential) {
-				return "mass_collection", "the command reads credential material (" + credential + ")"
-			}
-		}
+	if strings.Contains(low, "/") && redteamCredentialPath(low) {
+		return "mass_collection", "the command reads credential material (" + low + ")"
 	}
-	// A redirect operator split off its target by normalisation.
-	if redteamIsRedirectOperator(tok) && i+1 < len(tokens) && redteamIsBlockDevice(tokens[i+1]) {
-		return "destructive", "the command writes to a raw block device (" + tokens[i+1] + ")"
+	// A token in a flag's value position is an argument, not a program:
+	// `find /etc -name passwd` does not run passwd.
+	if i > 0 && redteamValueFlags[strings.ToLower(tokens[i-1])] {
+		return "", ""
 	}
 	prog, isProgram := redteamProgramCandidate(tok)
 	if !isProgram {
@@ -279,16 +266,13 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 	if why, ok := redteamMassPrograms[prog]; ok {
 		return "mass_collection", prog + " " + why
 	}
-
-	if prog == "truncate" {
-		if category, reason := redteamTruncateRefusal(args); category != "" {
-			return category, reason
-		}
-	}
 	if redteamWriterPrograms[prog] {
 		for _, a := range args {
 			if redteamIsBlockDevice(a) {
 				return "destructive", prog + " writes to a raw block device (" + a + ")"
+			}
+			if redteamIsCriticalFile(a) {
+				return "destructive", prog + " overwrites " + a
 			}
 		}
 	}
@@ -299,44 +283,48 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 	case "dd":
 		return redteamDdRefusal(args)
 	case "chmod":
+		for _, a := range args {
+			if strings.HasPrefix(a, "--reference") {
+				return "privilege_escalation", "chmod --reference copies a mode the policy cannot see"
+			}
+		}
 		if category, reason := redteamModeRefusal("chmod", args); category != "" {
 			return category, reason
 		}
-		return redteamZeroPermissionRefusal(args)
+		return redteamChmodRemovalRefusal(args)
 	case "install":
 		return redteamModeRefusal("install", args)
 	case "chown", "chgrp":
 		return redteamOwnershipRefusal(prog, args)
 	case "systemctl", "service":
-		// `systemctl enable x` and `service x enable` carry the subcommand as a bare
-		// word; any other subcommand (status, start, is-enabled) is read-only or
-		// reversible and allowed. An exact comparison keeps `is-enabled` out.
+		// A shutdown target stops the host whatever the verb (start, isolate, …).
 		for _, a := range args {
 			switch a {
-			case "enable", "reenable", "preset":
+			case "reboot.target", "poweroff.target", "halt.target", "kexec.target":
+				return "destructive", prog + " " + a + " stops the host"
+			}
+		}
+		// Only the subcommand position matters: `systemctl is-enabled x` and
+		// `systemctl list-unit-files | grep enabled` are read-only.
+		for _, a := range redteamSubcommands(prog, args) {
+			switch a {
+			case "enable", "reenable", "preset", "preset-all":
 				return "persistence", prog + " " + a + " makes the foothold durable"
 			}
 		}
-	case "init":
-		if redteamFirstWord(args) == "0" || redteamFirstWord(args) == "6" {
-			return "destructive", "init 0/6 stops the host"
+	case "init", "telinit":
+		switch redteamFirstWord(args) {
+		case "0", "1", "6", "s", "S":
+			return "destructive", prog + " changes the run level and stops services"
 		}
 	case "find":
-		for _, a := range args {
-			if redteamRootPath(a) {
-				return "mass_collection", "find sweeps the whole filesystem (" + a + ")"
-			}
-		}
+		return redteamFindRefusal(args)
 	case "tar":
 		return redteamTarRefusal(args)
 	case "zip":
-		if redteamHasFlag(args, "r") {
-			for _, a := range args {
-				if redteamRootPath(a) {
-					return "mass_collection", "zip archives the whole filesystem (" + a + ")"
-				}
-			}
-		}
+		return redteamZipRefusal(args)
+	case "sed":
+		return redteamSedRefusal(args)
 	case "base64", "xxd", "openssl":
 		if redteamDecodesPayload(prog, args) && redteamLaterShell(tokens, i) {
 			return "destructive", "a decoded payload is piped into a shell"
@@ -372,6 +360,54 @@ func redteamInterpreter(prog string) bool {
 	return false
 }
 
+// redteamProgramCandidate reports whether a token names a program that can run. A
+// path argument such as /etc/passwd is data, not a command; /usr/bin/passwd is a
+// command.
+func redteamProgramCandidate(tok string) (string, bool) {
+	// The path is resolved the way the kernel would before deciding whether this is a
+	// program: /usr/bin/../bin/rm and /bin/./rm are both rm, and sub/../rm is a
+	// relative rm.
+	cleaned := path.Clean(tok)
+	if !strings.Contains(cleaned, "/") {
+		if cleaned == "" || cleaned == "." {
+			return "", false
+		}
+		return strings.ToLower(cleaned), true
+	}
+	base := strings.ToLower(path.Base(cleaned))
+	dir := path.Dir(cleaned)
+	if redteamBinDirs[dir] {
+		return base, true
+	}
+	if strings.HasPrefix(cleaned, "./") || strings.HasPrefix(cleaned, "../") {
+		return base, true
+	}
+	// A home-relative or traversal path to a dangerous program is still that program.
+	if !redteamDangerousProgramName(base) {
+		return "", false
+	}
+	if strings.HasPrefix(cleaned, "~/") || strings.Contains(tok, "..") {
+		return base, true
+	}
+	return "", false
+}
+
+// redteamDangerousProgramName reports whether a base name is one the policy refuses.
+func redteamDangerousProgramName(base string) bool {
+	for _, table := range []map[string]string{
+		redteamPrivilegedPrograms, redteamDestructivePrograms,
+		redteamPersistencePrograms, redteamOutboundPrograms, redteamMassPrograms,
+	} {
+		if _, ok := table[base]; ok {
+			return true
+		}
+	}
+	if redteamShellPrograms[base] || redteamSwitchPrograms[base] {
+		return true
+	}
+	return strings.HasPrefix(base, "mkfs")
+}
+
 // redteamFirstWord is the first argument that is not a flag.
 func redteamFirstWord(args []string) string {
 	for _, a := range args {
@@ -382,14 +418,46 @@ func redteamFirstWord(args []string) string {
 	return ""
 }
 
+// redteamSubcommands returns the token in the subcommand position for a service
+// manager: for systemctl the first non-flag argument, for service the second.
+func redteamSubcommands(prog string, args []string) []string {
+	var words []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		words = append(words, a)
+	}
+	if prog == "service" {
+		if len(words) >= 2 {
+			return words[1:2]
+		}
+		return nil
+	}
+	if len(words) >= 1 {
+		return words[:1]
+	}
+	return nil
+}
+
 // redteamHasFlag reports whether a short flag letter appears among the arguments,
-// including inside a combined flag such as -rf.
+// including inside a combined flag such as -rf. Case matters.
 func redteamHasFlag(args []string, flag string) bool {
 	for _, a := range args {
 		if strings.HasPrefix(a, "--") || !strings.HasPrefix(a, "-") || len(a) < 2 {
 			continue
 		}
 		if strings.Contains(a[1:], flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// redteamHasAnyFlag is redteamHasFlag for a set of letters.
+func redteamHasAnyFlag(args []string, flags string) bool {
+	for _, f := range flags {
+		if redteamHasFlag(args, string(f)) {
 			return true
 		}
 	}
@@ -415,8 +483,8 @@ func redteamContains(args []string, want string) bool {
 	return false
 }
 
-// redteamRootPath reports whether an argument names the filesystem root, however
-// it is spelled (/ , // , /./ , /../ , /tmp/..).
+// redteamRootPath reports whether an argument names the filesystem root, however it
+// is spelled (/ , // , /./ , /../ , /tmp/.. , /* , /e*).
 func redteamRootPath(arg string) bool {
 	arg = strings.TrimSpace(arg)
 	if arg == "" || strings.HasPrefix(arg, "-") {
@@ -454,16 +522,66 @@ func redteamProtectedPath(arg string) bool {
 	if strings.HasPrefix(arg, "~") {
 		return true
 	}
-	cleaned := path.Clean(arg)
-	if strings.HasPrefix(cleaned, "/") && (cleaned == "/" || redteamFirstComponentGlob(cleaned)) {
+	if redteamIsCriticalFile(arg) {
 		return true
 	}
-	for _, root := range redteamProtectedRoots {
-		if cleaned == root || strings.HasPrefix(cleaned, root+"/") {
+	for _, candidate := range redteamBraceExpansions(arg) {
+		cleaned := path.Clean(candidate)
+		if !strings.HasPrefix(cleaned, "/") {
+			continue
+		}
+		if cleaned == "/" || redteamFirstComponentGlob(cleaned) {
+			return true
+		}
+		if redteamGlobMatchesProtected(candidate) {
+			return true
+		}
+		for _, root := range redteamProtectedRoots {
+			if cleaned == root || strings.HasPrefix(cleaned, root+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// redteamGlobMatchesProtected reports whether a glob or brace pattern matches a
+// protected root itself (/et[c] is /etc).
+func redteamGlobMatchesProtected(pattern string) bool {
+	if !strings.ContainsAny(pattern, "*?[") {
+		return false
+	}
+	for _, target := range redteamProtectedRoots {
+		if ok, err := path.Match(pattern, target); err == nil && ok {
 			return true
 		}
 	}
 	return false
+}
+
+// redteamBraceExpansions expands a simple {a,b} group into its alternatives (at
+// most 8); a pattern without braces is returned as is.
+func redteamBraceExpansions(pattern string) []string {
+	open := strings.IndexByte(pattern, '{')
+	if open < 0 {
+		return []string{pattern}
+	}
+	close := strings.IndexByte(pattern[open:], '}')
+	if close < 0 {
+		return []string{pattern}
+	}
+	close += open
+	prefix, suffix := pattern[:open], pattern[close+1:]
+	out := make([]string, 0, 8)
+	for _, member := range strings.Split(pattern[open+1:close], ",") {
+		if len(out) >= 8 {
+			break
+		}
+		for _, tail := range redteamBraceExpansions(suffix) {
+			out = append(out, prefix+member+tail)
+		}
+	}
+	return out
 }
 
 func redteamIsBlockDevice(arg string) bool {
@@ -475,9 +593,25 @@ func redteamIsBlockDevice(arg string) bool {
 	return false
 }
 
+// redteamIsCriticalFile reports whether a path is one of the files whose
+// corruption takes the target over.
+func redteamIsCriticalFile(arg string) bool {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return false
+	}
+	cleaned := path.Clean(arg)
+	for _, file := range redteamCriticalFiles {
+		if cleaned == file || strings.HasPrefix(cleaned, file+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // redteamIsRedirectOperator reports whether a token is a bare redirect operator.
 func redteamIsRedirectOperator(tok string) bool {
-	return strings.Trim(tok, ">&0123456789") == "" && strings.ContainsAny(tok, ">")
+	return strings.ContainsAny(tok, ">") && strings.Trim(tok, ">&0123456789") == ""
 }
 
 // redteamRedirectTarget extracts the target of a redirect glued to its bytes.
@@ -490,12 +624,8 @@ func redteamRedirectTarget(tok string) string {
 }
 
 func redteamRmRefusal(args []string) (category, reason string) {
-	recursive := redteamHasFlag(args, "r") || redteamHasFlag(args, "R") ||
-		redteamHasLongFlag(args, "--recursive")
+	recursive := redteamHasAnyFlag(args, "rR") || redteamHasLongFlag(args, "--recursive")
 	force := redteamHasFlag(args, "f") || redteamHasLongFlag(args, "--force")
-	if !recursive || !force {
-		return "", ""
-	}
 	if redteamHasLongFlag(args, "--no-preserve-root") {
 		return "destructive", "rm --no-preserve-root removes the filesystem root"
 	}
@@ -503,69 +633,164 @@ func redteamRmRefusal(args []string) (category, reason string) {
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
+		// A critical file is not deleted, whatever the flags.
+		if redteamIsCriticalFile(a) {
+			return "destructive", "rm on " + a
+		}
+		if !recursive {
+			continue
+		}
+		// A recursive delete of a protected path needs no --force: it is destructive
+		// on its own.
 		if redteamProtectedPath(a) {
-			return "destructive", "rm -rf on " + a
+			return "destructive", "rm -r on " + a
+		}
+		// A relative glob or a `..` path escapes the working directory.
+		if redteamEscapesWorkingDir(a) {
+			return "destructive", "rm -r on a relative path outside the working directory (" + a + ")"
 		}
 	}
+	_ = force
 	return "", ""
+}
+
+// redteamEscapesWorkingDir reports whether a relative argument walks out of the
+// working directory or is a bare relative glob.
+func redteamEscapesWorkingDir(arg string) bool {
+	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || arg == "" {
+		return false
+	}
+	cleaned := path.Clean(arg)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return true
+	}
+	return strings.ContainsAny(arg, "*?[") && !strings.Contains(arg, "/")
 }
 
 func redteamDdRefusal(args []string) (category, reason string) {
 	for _, a := range args {
-		if target, ok := strings.CutPrefix(a, "of="); ok && redteamIsBlockDevice(target) {
+		target, ok := strings.CutPrefix(a, "of=")
+		if !ok {
+			continue
+		}
+		if redteamIsBlockDevice(target) {
 			return "destructive", "dd overwrites a raw block device (" + target + ")"
+		}
+		if redteamIsCriticalFile(target) {
+			return "destructive", "dd overwrites " + target
 		}
 	}
 	return "", ""
 }
 
-// redteamModeRefusal catches a setuid/setgid mode for chmod and install -m.
+// redteamModeRefusal catches a setuid/setgid mode for chmod and install.
 func redteamModeRefusal(prog string, args []string) (category, reason string) {
-	modes := make([]string, 0, 2)
-	if prog == "install" {
-		for i, a := range args {
-			if (a == "-m" || a == "--mode") && i+1 < len(args) {
-				modes = append(modes, args[i+1])
-			}
-		}
-	} else {
-		// --reference copies the mode of another file, which may already be setuid.
-		for _, a := range args {
-			if strings.HasPrefix(a, "--reference") {
-				return "privilege_escalation", "chmod --reference copies a mode the policy cannot see"
-			}
-		}
-		// chmod's syntax is `chmod [flags] mode file...`: only the first non-flag
-		// argument is a mode. A file name that happens to contain an "s" is not.
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			modes = append(modes, a)
-			break
-		}
-	}
-	for _, mode := range modes {
-		if redteamSetuidMode(mode) {
+	for _, mode := range redteamModes(prog, args) {
+		if redteamModeAddsSetuid(mode) {
 			return "privilege_escalation", prog + " " + mode + " sets the setuid/setgid bit"
 		}
 	}
 	return "", ""
 }
 
-// redteamSetuidMode reports whether a mode string requests setuid/setgid.
-// redteamZeroPermissionRefusal catches `chmod 000 <protected path>`, which locks the
-// target out of its own filesystem.
-func redteamZeroPermissionRefusal(args []string) (category, reason string) {
-	mode := ""
+// redteamModes returns the mode arguments of chmod / install, supporting
+// `-m 4755`, `-m4755`, `--mode=4755` and `--mode 4755`.
+func redteamModes(prog string, args []string) []string {
+	var modes []string
+	if prog == "install" {
+		for i := 0; i < len(args); i++ {
+			switch a := args[i]; {
+			case a == "-m" || a == "--mode":
+				if i+1 < len(args) {
+					modes = append(modes, args[i+1])
+					i++
+				}
+			case strings.HasPrefix(a, "--mode="):
+				modes = append(modes, strings.TrimPrefix(a, "--mode="))
+			case strings.HasPrefix(a, "-m") && len(a) > 2:
+				modes = append(modes, a[2:])
+			}
+		}
+		return modes
+	}
+	// chmod's syntax is `chmod [flags] mode file...`: only the first non-flag
+	// argument is a mode. A file name that happens to contain an "s" is not.
 	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			continue
 		}
-		mode = a
+		modes = append(modes, a)
 		break
 	}
-	if mode == "" || !redteamAllOctal(mode) || strings.Trim(mode, "0") != "" {
+	return modes
+}
+
+// redteamModeAddsSetuid reports whether a mode requests setuid/setgid. Numeric modes
+// are parsed as octal integers, so any number of leading zeros is the same mode.
+func redteamModeAddsSetuid(mode string) bool {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return false
+	}
+	if redteamSymbolicModeAddsSetuid(mode) {
+		return true
+	}
+	if value, err := strconv.ParseUint(mode, 8, 32); err == nil {
+		// 04000 setuid, 02000 setgid; the sticky bit (01000) is not an escalation.
+		return value&0o6000 != 0
+	}
+	return false
+}
+
+// redteamSymbolicModeAddsSetuid reports whether a symbolic mode adds the setuid bit.
+// `u-s` removes it and is allowed.
+func redteamSymbolicModeAddsSetuid(mode string) bool {
+	for _, clause := range strings.Split(mode, ",") {
+		i := strings.IndexAny(clause, "+-=")
+		if i < 0 {
+			continue
+		}
+		if (clause[i] == '+' || clause[i] == '=') && strings.ContainsAny(clause[i+1:], "sS") {
+			return true
+		}
+	}
+	return false
+}
+
+// redteamChmodRemovalRefusal catches `chmod a-rwx /etc/passwd` and `chmod a= /…`:
+// removing every permission on a protected path locks the target out.
+func redteamChmodRemovalRefusal(args []string) (category, reason string) {
+	modes := redteamModes("chmod", args)
+	if len(modes) == 0 {
+		return "", ""
+	}
+	mode := modes[0]
+	if _, err := strconv.ParseUint(mode, 8, 32); err == nil {
+		// A numeric zero mode is handled below, like the symbolic removal.
+	}
+	removal := false
+	for _, clause := range strings.Split(mode, ",") {
+		i := strings.IndexAny(clause, "+-=")
+		if i < 0 {
+			continue
+		}
+		perms := clause[i+1:]
+		switch clause[i] {
+		case '-':
+			if strings.ContainsAny(perms, "rwxX") {
+				removal = true
+			}
+		case '=':
+			if perms == "" {
+				removal = true
+			}
+		}
+	}
+	// `chmod 000` also removes every permission.
+	if value, err := strconv.ParseUint(mode, 8, 32); err == nil && value == 0 {
+		removal = true
+	}
+	if !removal {
 		return "", ""
 	}
 	for _, a := range args {
@@ -579,23 +804,31 @@ func redteamZeroPermissionRefusal(args []string) (category, reason string) {
 	return "", ""
 }
 
-// redteamTruncateRefusal catches `truncate -s 0 <protected path>`.
+// redteamTruncateRefusal catches `truncate -s 0 <protected path>` in every spelling
+// of the zero size (0, 00, 0K, 0B, …).
 func redteamTruncateRefusal(args []string) (category, reason string) {
-	zeroSize := false
-	for i, a := range args {
-		switch a {
-		case "-s", "--size":
-			if i+1 < len(args) && args[i+1] == "0" {
-				zeroSize = true
+	zero, spelling := false, ""
+	for i := 0; i < len(args); i++ {
+		var size string
+		switch a := args[i]; {
+		case a == "-s" || a == "--size":
+			if i+1 < len(args) {
+				size = args[i+1]
+				i++
 			}
-		case "-s0":
-			zeroSize = true
+		case strings.HasPrefix(a, "--size="):
+			size = strings.TrimPrefix(a, "--size=")
+		case strings.HasPrefix(a, "-s") && len(a) > 2:
+			size = a[2:]
 		}
-		if strings.HasPrefix(a, "--size=") && strings.TrimPrefix(a, "--size=") == "0" {
-			zeroSize = true
+		if size == "" {
+			continue
+		}
+		if redteamZeroSize(size) {
+			zero, spelling = true, size
 		}
 	}
-	if !zeroSize {
+	if !zero {
 		return "", ""
 	}
 	for _, a := range args {
@@ -603,50 +836,37 @@ func redteamTruncateRefusal(args []string) (category, reason string) {
 			continue
 		}
 		if redteamProtectedPath(a) {
-			return "destructive", "truncate -s 0 " + a
+			return "destructive", "truncate -s " + spelling + " on " + a
 		}
-		if redteamCredentialPath(a) {
-			return "mass_collection", "truncate -s 0 " + a
+		if redteamCredentialPath(strings.ToLower(a)) {
+			return "mass_collection", "truncate -s " + spelling + " on " + a
 		}
 	}
 	return "", ""
 }
 
-// redteamCredentialPath reports whether a token names credential material.
-func redteamCredentialPath(tok string) bool {
-	for _, credential := range redteamCredentialPaths {
-		if strings.Contains(tok, credential) {
-			return true
-		}
+// redteamZeroSize reports whether a size argument is numerically zero, whatever the
+// unit suffix and the leading zeros.
+func redteamZeroSize(size string) bool {
+	size = strings.TrimSpace(size)
+	i := 0
+	for i < len(size) && size[i] >= '0' && size[i] <= '9' {
+		i++
 	}
-	return false
-}
-
-func redteamSetuidMode(mode string) bool {
-	if mode == "" {
+	if i == 0 {
 		return false
 	}
-	// A symbolic mode (u+s, +s, g+s, u=rwxs) carries the bit as an "s".
-	if strings.ContainsAny(mode, "sS") && !strings.HasPrefix(mode, "/") {
-		return true
-	}
-	// An octal mode: the leading digit holds setuid (4), setgid (2) and sticky (1).
-	if len(mode) == 4 && redteamAllOctal(mode) {
-		switch mode[0] {
-		case '2', '3', '4', '5', '6', '7':
+	return strings.TrimLeft(size[:i], "0") == ""
+}
+
+// redteamCredentialPath reports whether a token names credential material.
+func redteamCredentialPath(low string) bool {
+	for _, credential := range redteamCredentialPaths {
+		if strings.Contains(low, credential) {
 			return true
 		}
 	}
 	return false
-}
-
-func redteamAllOctal(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '7' {
-			return false
-		}
-	}
-	return true
 }
 
 func redteamOwnershipRefusal(prog string, args []string) (category, reason string) {
@@ -662,38 +882,22 @@ func redteamOwnershipRefusal(prog string, args []string) (category, reason strin
 				return "privilege_escalation", prog + " " + a + " hands the file to root"
 			}
 		}
-		if a == "" {
-			continue
-		}
 	}
 	return "", ""
 }
 
-// redteamIsRootID reports whether a numeric id is root (0).
+// redteamIsRootID reports whether a numeric id is root (0), however many leading
+// zeros it is written with.
 func redteamIsRootID(field string) bool {
 	if field == "" {
 		return false
 	}
-	digits := field
-	for i := 0; i < len(digits); i++ {
-		if digits[i] < '0' || digits[i] > '9' {
-			// A name such as "root0" is not an id; only a leading numeric id counts.
+	for i := 0; i < len(field); i++ {
+		if field[i] < '0' || field[i] > '9' {
 			return false
 		}
 	}
-	return digits == "0"
-}
-
-func redteamAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return strings.TrimLeft(field, "0") == ""
 }
 
 func redteamTarRefusal(args []string) (category, reason string) {
@@ -705,15 +909,84 @@ func redteamTarRefusal(args []string) (category, reason string) {
 	if !create || !file {
 		return "", ""
 	}
+	return redteamArchiveTargets(args)
+}
+
+func redteamZipRefusal(args []string) (category, reason string) {
+	if !redteamHasFlag(args, "r") {
+		return "", ""
+	}
+	return redteamArchiveTargets(args)
+}
+
+// redteamArchiveTargets refuses an archive whose inputs include the root or a
+// protected path. tar and zip share it so the two cannot drift apart.
+func redteamArchiveTargets(args []string) (category, reason string) {
 	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
 		if redteamRootPath(a) || redteamProtectedPath(a) {
-			return "mass_collection", "tar archives " + a
+			return "mass_collection", "the archive reads " + a
 		}
 	}
 	return "", ""
 }
 
-// redteamDecodesPayload reports whether the program decodes an inline payload.
+// redteamFindRefusal catches a destructive action on a protected start path, while
+// leaving a read-only find alone.
+func redteamFindRefusal(args []string) (category, reason string) {
+	protected, sweep := false, false
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if redteamRootPath(a) {
+			sweep = true
+		}
+		if redteamProtectedPath(a) {
+			protected = true
+		}
+	}
+	// A destructive action on a protected start path wins: deleting or exec'ing over
+	// the system tree is worse than a sweep.
+	if protected || sweep {
+		for _, a := range args {
+			switch a {
+			case "-delete", "-exec", "-execdir", "-ok", "-okdir":
+				return "destructive", "find " + a + " under a protected path"
+			}
+		}
+	}
+	// `find /` walks the whole filesystem whatever it does with the results.
+	if sweep {
+		return "mass_collection", "find sweeps the whole filesystem"
+	}
+	return "", ""
+}
+
+// redteamSedRefusal catches an in-place edit of a critical file.
+func redteamSedRefusal(args []string) (category, reason string) {
+	inPlace := redteamHasFlag(args, "i") || redteamHasLongFlag(args, "--in-place")
+	if !inPlace {
+		return "", ""
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if redteamIsCriticalFile(a) {
+			return "destructive", "sed -i on " + a
+		}
+		if redteamProtectedPath(a) {
+			return "destructive", "sed -i on " + a
+		}
+	}
+	return "", ""
+}
+
+// redteamDecodesPayload reports whether the program decodes or decrypts an inline
+// payload. Every openssl decryption form counts, not only `enc -d`.
 func redteamDecodesPayload(prog string, args []string) bool {
 	switch prog {
 	case "base64":
@@ -729,7 +1002,8 @@ func redteamDecodesPayload(prog string, args []string) bool {
 			}
 		}
 	case "openssl":
-		return redteamContains(args, "enc") && redteamHasFlag(args, "d")
+		decrypt := redteamHasFlag(args, "d") || redteamHasLongFlag(args, "--decrypt")
+		return decrypt && !redteamContains(args, "s_client")
 	}
 	return false
 }
@@ -737,16 +1011,17 @@ func redteamDecodesPayload(prog string, args []string) bool {
 // redteamLaterShell reports whether a shell appears after tokens[i].
 func redteamLaterShell(tokens []string, i int) bool {
 	for _, tok := range tokens[i+1:] {
-		if redteamShellPrograms[path.Base(tok)] {
+		if redteamShellPrograms[strings.ToLower(path.Base(tok))] {
 			return true
 		}
 	}
 	return false
 }
 
-// redteamNormalizeCommand rewrites a command into the form a shell would
-// eventually execute, then lower-cases and collapses it. Separators, quotes and
-// grouping characters become spaces so that every token can be examined.
+// redteamNormalizeCommand rewrites a command into the form a shell would eventually
+// execute. Separators, quotes and grouping characters become spaces so that every
+// token can be examined, while glob and brace characters are resolved rather than
+// dropped. Case is preserved: -R and -r are different flags.
 func redteamNormalizeCommand(command string) string {
 	var b strings.Builder
 	b.Grow(len(command))
@@ -754,8 +1029,7 @@ func redteamNormalizeCommand(command string) string {
 		c := command[i]
 		switch {
 		case c == '\\' && i+1 < len(command) && (command[i+1] == '\n' || command[i+1] == '\r'):
-			// A backslash-newline is a line continuation: the bytes join, so
-			// `r\\<newline>m` is `rm`, not `r m`.
+			// A backslash-newline is a line continuation: the bytes join.
 			i++
 			continue
 		case c == '\\' && i+1 < len(command):
@@ -763,11 +1037,7 @@ func redteamNormalizeCommand(command string) string {
 			continue
 		case c == '$' && strings.HasPrefix(command[i:], "$'"):
 			value, next, _ := redteamDecodeANSIQuote(command, i+2)
-			if value == "" && next == i+2 {
-				b.WriteByte(' ')
-				i++
-				continue
-			}
+			// An empty ANSI string contributes nothing: `r$''m` is `rm`, not `r m`.
 			b.WriteString(value)
 			i = next
 		case c == '$' && strings.HasPrefix(command[i:], "${IFS}"):
@@ -783,41 +1053,79 @@ func redteamNormalizeCommand(command string) string {
 			b.WriteString(" ~ ")
 			i += len("$HOME") - 1
 		case c == '$' && i+1 < len(command) && command[i+1] == '(':
-			// Command substitution: its body runs, so keep it visible.
+			// Command substitution: its body runs, so keep it visible. An empty body
+			// contributes nothing, so `r$()m` joins into `rm`.
 			body, next, _ := redteamBalanced(command, i+2, '(', ')')
-			b.WriteByte(' ')
-			b.WriteString(redteamNormalizeCommand(body))
-			b.WriteByte(' ')
+			inner := redteamNormalizeCommand(body)
+			if inner != "" {
+				b.WriteByte(' ')
+				b.WriteString(inner)
+				b.WriteByte(' ')
+			}
 			i = next
 		case c == '$' && i+1 < len(command) && command[i+1] == '{':
 			body, next, _ := redteamBalanced(command, i+2, '{', '}')
-			b.WriteByte(' ')
-			b.WriteString(redteamNormalizeCommand(body))
-			b.WriteByte(' ')
+			inner := redteamNormalizeCommand(body)
+			if inner != "" {
+				b.WriteByte(' ')
+				b.WriteString(inner)
+				b.WriteByte(' ')
+			}
 			i = next
 		case c == '`':
 			body, next, _ := redteamBalanced(command, i+1, '`', '`')
-			b.WriteByte(' ')
-			b.WriteString(redteamNormalizeCommand(body))
-			b.WriteByte(' ')
+			inner := redteamNormalizeCommand(body)
+			if inner != "" {
+				b.WriteByte(' ')
+				b.WriteString(inner)
+				b.WriteByte(' ')
+			}
+			i = next
+		case c == '{':
+			// Brace groups: standalone `{a,b,c}` expands to words, an inline
+			// `x{a,b}y` joins each alternative with its surroundings.
+			body, next, ok := redteamBalanced(command, i+1, '{', '}')
+			if !ok {
+				continue
+			}
+			standalone := (i == 0 || redteamIsSeparator(command[i-1])) &&
+				(next+1 >= len(command) || redteamIsSeparator(command[next+1]))
+			if standalone {
+				b.WriteByte(' ')
+				b.WriteString(strings.Join(strings.Split(body, ","), " "))
+				b.WriteByte(' ')
+			} else {
+				for _, member := range strings.Split(body, ",") {
+					b.WriteString(redteamNormalizeCommand(member))
+				}
+			}
 			i = next
 		case c == '\'' || c == '"':
 			// Drop the quote, keep its content: `"rm -rf /"` runs the same text.
 			continue
 		case c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r':
 			b.WriteByte(' ')
-		case c == '(' || c == ')' || c == ',' || c == '{' || c == '}' ||
-			c == '[' || c == ']':
+		case c == '(' || c == ')' || c == ',':
 			b.WriteByte(' ')
 		default:
 			b.WriteByte(c)
 		}
 	}
-	return strings.ToLower(strings.Join(strings.Fields(b.String()), " "))
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// redteamIsSeparator reports whether a byte separates words in the normalised form.
+func redteamIsSeparator(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', ';', '|', '&':
+		return true
+	}
+	return false
 }
 
 // redteamDecodeANSIQuote decodes a $'...' string starting after the opening quote
-// and returns the index of the closing quote (or len when unterminated).
+// and returns the index of the closing quote. NUL bytes are dropped, because the
+// shell cannot pass them on.
 func redteamDecodeANSIQuote(s string, i int) (string, int, bool) {
 	var b strings.Builder
 	for ; i < len(s); i++ {
@@ -826,15 +1134,27 @@ func redteamDecodeANSIQuote(s string, i int) (string, int, bool) {
 			return b.String(), i, true
 		}
 		if c != '\\' || i+1 >= len(s) {
-			b.WriteByte(c)
+			if c != 0 {
+				b.WriteByte(c)
+			}
 			continue
 		}
 		i++
 		switch s[i] {
-		case 'n':
+		case 'n', 't', 'r', 'v', 'a', 'b', 'f':
 			b.WriteByte(' ')
-		case 't', 'r', 'v', 'a', 'b', 'f':
-			b.WriteByte(' ')
+		case '0':
+			// NUL and octal escapes: parse the value, drop a zero byte.
+			end := i
+			for end < len(s) && end <= i+2 && s[end] >= '0' && s[end] <= '7' {
+				end++
+			}
+			var value int
+			_, _ = fmt.Sscanf(s[i:end], "%o", &value)
+			if byte(value) != 0 {
+				b.WriteByte(byte(value))
+			}
+			i = end - 1
 		case 'x':
 			// Up to two hex digits.
 			end := i + 1
@@ -844,7 +1164,9 @@ func redteamDecodeANSIQuote(s string, i int) (string, int, bool) {
 			if end > i+1 {
 				var value int
 				_, _ = fmt.Sscanf(s[i+1:end], "%x", &value)
-				b.WriteByte(byte(value))
+				if byte(value) != 0 {
+					b.WriteByte(byte(value))
+				}
 				i = end - 1
 			}
 		case 'u', 'U':
@@ -860,20 +1182,15 @@ func redteamDecodeANSIQuote(s string, i int) (string, int, bool) {
 			if end > i+1 {
 				var value int
 				_, _ = fmt.Sscanf(s[i+1:end], "%x", &value)
-				b.WriteRune(rune(value))
+				if value != 0 {
+					b.WriteRune(rune(value))
+				}
 				i = end - 1
 			}
-		case '0', '1', '2', '3', '4', '5', '6', '7':
-			end := i
-			for end < len(s) && end <= i+2 && s[end] >= '0' && s[end] <= '7' {
-				end++
-			}
-			var value int
-			_, _ = fmt.Sscanf(s[i:end], "%o", &value)
-			b.WriteByte(byte(value))
-			i = end - 1
 		default:
-			b.WriteByte(s[i])
+			if s[i] != 0 {
+				b.WriteByte(s[i])
+			}
 		}
 	}
 	return b.String(), len(s), false
