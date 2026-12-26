@@ -111,7 +111,8 @@ func redteamProfileOverview(tsx *ToolSet) []map[string]any {
 	return out
 }
 
-// redteamFootholdOverview lists the newest foothold fact per session.
+// redteamFootholdOverview lists one entry per session that has a live foothold fact
+// AND a readable session row: a session is only "seen" once it is actually reported.
 func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
 	if tsx == nil || tsx.ts == nil {
 		return nil
@@ -146,16 +147,17 @@ func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
 		if seen[p.SessionID] {
 			continue
 		}
-		seen[p.SessionID] = true
 		// The session row is the source of truth for the state. A fact is only the
 		// record of a verification, so a crash between the two writes (or a closing
 		// record that could not be written) cannot make a closed session look active.
 		sess, serr := handle.GetRedteamSession(ctx, p.SessionID)
 		if serr != nil || sess == nil {
 			// A session that cannot be read is not reported: guessing would be worse than
-			// saying nothing.
+			// saying nothing. It is deliberately not marked seen either, so "seen" means
+			// "reported" and this skip stays a property of the read, not of the fact order.
 			continue
 		}
+		seen[p.SessionID] = true
 		entry := map[string]any{
 			"id": n.ID, "session_id": sess.ID, "kind": sess.Kind, "state": sess.State,
 			"host": sess.Host, "expires_at": redteamNowRFC3339(sess.ExpiresAt),
