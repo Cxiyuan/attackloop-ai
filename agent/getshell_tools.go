@@ -289,10 +289,13 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 		closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
 	}
 	if footholdErr != nil {
-		// One retry, then correct the record: a live "active" foothold fact for a closed
-		// session would make redteamFootholdOverview (and the planner) believe a foothold
-		// still exists.
-		if hook := redteamEvidenceHooks.ClosingFootholdNode; hook == nil {
+		// A failed AddNode may have been an uncertain commit, so check whether the
+		// closing record landed anyway before writing a second one; only then retry, and
+		// only once. Finally correct the record: a live "active" foothold fact for a
+		// closed session would make redteamFootholdOverview believe it still exists.
+		if written, werr := st.footholdFactForSession(sess.ID, out.State); werr == nil && written > 0 {
+			closingID, footholdErr = written, nil
+		} else if hook := redteamEvidenceHooks.ClosingFootholdNode; hook == nil {
 			closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
 		}
 		if footholdErr != nil {
@@ -889,6 +892,31 @@ func cmdHTTPCleanupPayload(template string) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return raw
+}
+
+// footholdFactForSession returns the id of a live foothold fact of this session that
+// already records the given state, so a retry cannot write a duplicate closing record.
+func (st *redteamSettler) footholdFactForSession(sessionID int64, state string) (int64, error) {
+	if st.store == nil {
+		return 0, errors.New("the exploration graph is unavailable")
+	}
+	nodes, err := st.store.FactsBySubtype(db.FactSubtypeFoothold)
+	if err != nil {
+		return 0, err
+	}
+	for _, n := range nodes {
+		if isInactiveChainNode(n) {
+			continue
+		}
+		var p struct {
+			SessionID int64  `json:"session_id"`
+			State     string `json:"state"`
+		}
+		if json.Unmarshal(n.Payload, &p) == nil && p.SessionID == sessionID && p.State == state {
+			return n.ID, nil
+		}
+	}
+	return 0, nil
 }
 
 // retireStaleFootholdFacts dismisses the live foothold facts of one session. It is the

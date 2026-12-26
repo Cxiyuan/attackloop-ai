@@ -1866,11 +1866,13 @@ func TestGetShellCloseReportsAnUnretirableCapability(t *testing.T) {
 	if sess.State != db.RedteamStateCleanupFailed {
 		t.Fatalf("stored state = %q", sess.State)
 	}
-	// The closing capability fact must not claim "closed" while the report says
-	// cleanup_failed.
+	// Exactly one closing capability fact, in the settlement state, replacing the held
+	// one. Asserting "no closed fact" alone would pass if the fact were never written.
+	closingFacts := 0
 	for _, n := range capabilityFactsForSession(t, store, out.SessionID) {
 		var p struct {
-			Status string `json:"status"`
+			Status   string `json:"status"`
+			Replaces int64  `json:"replaces"`
 		}
 		if json.Unmarshal(n.Payload, &p) != nil {
 			continue
@@ -1878,6 +1880,50 @@ func TestGetShellCloseReportsAnUnretirableCapability(t *testing.T) {
 		if p.Status == "closed" {
 			t.Fatalf("the closing capability fact still says closed: node %d", n.ID)
 		}
+		if p.Status == db.RedteamStateCleanupFailed {
+			closingFacts++
+			if p.Replaces != sess.CapabilityNodeID || p.Replaces == 0 {
+				t.Fatalf("the closing capability fact replaces %d, want %d", p.Replaces, sess.CapabilityNodeID)
+			}
+		}
+	}
+	if closingFacts != 1 {
+		t.Fatalf("closing capability facts = %d, want exactly 1", closingFacts)
+	}
+}
+
+// The overview must keep listing a normal, live foothold: the inactive-node filter is
+// for retired records only.
+func TestRedteamFootholdOverviewListsLiveSessions(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
+	opened := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
+		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
+		"template": "127.0.0.1; {{CMD}}",
+	})
+	if opened.IsError {
+		t.Fatalf("open failed: %s", opened.Flatten())
+	}
+	var out struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(opened.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range redteamFootholdOverview(NewToolSet(store, "worker")) {
+		if id, _ := entry["session_id"].(int64); id != out.SessionID {
+			continue
+		}
+		found = true
+		if state, _ := entry["state"].(string); state != db.RedteamStateActive {
+			t.Fatalf("the live foothold is reported as %q", state)
+		}
+	}
+	if !found {
+		t.Fatal("the overview does not list a live foothold")
 	}
 }
 
@@ -1990,7 +2036,10 @@ func TestRedteamSettleWithAMissingCapabilityNode(t *testing.T) {
 	if result.State != db.RedteamStateCleanupFailed {
 		t.Fatalf("state = %q, want cleanup_failed", result.State)
 	}
-	if !strings.Contains(result.Reason, "cannot be retired") {
+	if !strings.Contains(result.Reason, "could not be retired") {
 		t.Fatalf("reason = %q", result.Reason)
+	}
+	if !strings.Contains(result.Reason, "was not updated in this exploration") {
+		t.Fatalf("the reason does not name the missing node: %q", result.Reason)
 	}
 }

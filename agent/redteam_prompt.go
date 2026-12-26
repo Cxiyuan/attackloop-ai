@@ -120,6 +120,11 @@ func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
 	seen := map[int64]bool{}
 	out := make([]map[string]any, 0, 8)
 	for _, n := range nodes {
+		// A retired fact is history: keeping it would report a closed session as active
+		// again, because the payload still carries the state it had when it was written.
+		if isInactiveChainNode(n) {
+			continue
+		}
 		var p struct {
 			SessionID  int64  `json:"session_id"`
 			Kind       string `json:"kind"`
