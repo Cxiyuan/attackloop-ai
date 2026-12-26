@@ -137,9 +137,9 @@ type redteamSettler struct {
 	intent int64
 }
 
-// joinSettlementNote joins the non-empty parts of a settlement note with "; ", so a
-// note that starts empty never grows a dangling separator.
-func joinSettlementNote(parts ...string) string {
+// joinNoteParts joins the non-empty parts of a note or warning with "; ", so an empty
+// part never produces a dangling or doubled separator.
+func joinNoteParts(parts ...string) string {
 	kept := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part = strings.TrimSpace(part); part != "" {
@@ -261,10 +261,10 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	recordCtx, cancelRecord := redteamStateCtx()
 	defer cancelRecord()
 	if warning := st.writeClosingFacts(recordCtx, sess, out); warning != "" {
-		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+		out.Warning = joinNoteParts(out.Warning, warning)
 	}
 	if warning := st.writeAudit(recordCtx, sess, out, doCleanup); warning != "" {
-		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+		out.Warning = joinNoteParts(out.Warning, warning)
 	}
 	if out.Warning != "" {
 		slog.Error("[redteam] session closed but its record is incomplete", "session", sess.ID, "warning", out.Warning)
@@ -272,7 +272,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	if state == db.RedteamStateCleanupFailed {
 		// Append, never replace: a retire or state failure is the reason the operator
 		// has to see.
-		out.Note = joinSettlementNote(out.Note, "the session could not be closed cleanly: "+reason)
+		out.Note = joinNoteParts(out.Note, "the session could not be closed cleanly: "+reason)
 	}
 	return out
 }
@@ -889,7 +889,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 	out.State = result.State
 	out.EvidenceIDs = append(out.EvidenceIDs, result.ExchangeIDs...)
 	if result.Warning != "" {
-		out.Note = strings.TrimSpace(out.Note + "; " + result.Warning)
+		out.Note = joinNoteParts(out.Note, result.Warning)
 	}
 	switch result.State {
 	case db.RedteamStateClosed:
@@ -1097,7 +1097,7 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	}
 	intent := redteamIntent(ctx)
 	// Lineage edges are bookkeeping: a failure is reported, not fatal.
-	note := func(text string) { out.Note = strings.TrimSpace(out.Note + "; " + text) }
+	note := func(text string) { out.Note = joinNoteParts(out.Note, text) }
 	if redteamEvidenceHooks.FootholdNode != nil {
 		if err := redteamEvidenceHooks.FootholdNode(); err != nil {
 			return fmt.Errorf("the foothold fact could not be written: %w", err)
@@ -1614,7 +1614,7 @@ func runGetShellClose(ctx context.Context, t *ToolSet, in getshellCloseInput) (*
 	result := settler.settle(ctx, sess, doCleanup)
 	note := result.Note
 	if result.Warning != "" {
-		note = strings.TrimSpace(note + "; " + result.Warning)
+		note = joinNoteParts(note, result.Warning)
 	}
 	return &getshellCloseOutput{
 		SessionID: sess.ID, State: result.State, Cleaned: result.Cleaned,

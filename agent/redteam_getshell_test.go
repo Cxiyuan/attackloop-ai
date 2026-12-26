@@ -1990,6 +1990,15 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 	if !strings.Contains(closed.Note, "closing foothold fact could not be written") {
 		t.Fatalf("the missing closing record is not reported: %q", closed.Note)
 	}
+	// The warning reaches the close output through settle and runGetShellClose, and the
+	// failed write plus the retire fallback exercise both joins: neither may leave a
+	// leading or doubled separator.
+	if strings.HasPrefix(closed.Note, ";") {
+		t.Fatalf("the close note starts with a separator: %q", closed.Note)
+	}
+	if strings.Contains(closed.Note, "; ;") {
+		t.Fatalf("the close note has a doubled separator: %q", closed.Note)
+	}
 	// The capability is still retired, and the newest foothold fact for the session is
 	// the open-time one only because the closing one failed: it must not be the newest
 	// as "closed" while the DB says closed but the record is missing.
