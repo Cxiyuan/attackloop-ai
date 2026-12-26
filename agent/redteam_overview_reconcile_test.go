@@ -91,3 +91,60 @@ func TestRedteamFootholdOverviewUsesTheSessionRow(t *testing.T) {
 		t.Fatalf("live session state = %q, want active", state)
 	}
 }
+
+// A session whose row cannot be read is reported nowhere, no matter how many live
+// facts name it: the overview never falls back to the fact payload, so fail-closed
+// cannot be talked out of by a duplicate verification record.
+func TestRedteamFootholdOverviewUnreadableSessionIsNeverReported(t *testing.T) {
+	store := guardTaskStore(t)
+	const missing = int64(987654321)
+	for _, host := range []string{"10.9.9.9", "10.9.9.10"} {
+		addGuardNode(t, store, db.KindFact, map[string]any{
+			"subtype": db.FactSubtypeFoothold, "session_id": missing, "kind": db.RedteamKindCmdHTTP,
+			"state": db.RedteamStateActive, "host": host,
+		}, "confirmed")
+	}
+
+	entries := redteamFootholdOverview(NewToolSet(store, "worker"))
+	if len(entries) != 0 {
+		t.Fatalf("facts without a session row produced %d overview entries: %+v", len(entries), entries)
+	}
+}
+
+// Duplicate live facts for the same session collapse into one entry, and the entry
+// keeps reporting the row's state rather than the fact's.
+func TestRedteamFootholdOverviewDedupesLiveFactsPerSession(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+
+	sess := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	sessionID, err := handle.CreateRedteamSession(context.Background(), sess)
+	if err != nil {
+		t.Fatalf("create active session: %v", err)
+	}
+	for _, host := range []string{"10.1.1.1", "10.1.1.2"} {
+		addGuardNode(t, store, db.KindFact, map[string]any{
+			"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "kind": db.RedteamKindWebshellHTTP,
+			"state": db.RedteamStateActive, "host": host,
+		}, "confirmed")
+	}
+
+	entries := redteamFootholdOverview(NewToolSet(store, "worker"))
+	var matched []map[string]any
+	for _, entry := range entries {
+		if id, ok := entry["session_id"].(int64); ok && id == sessionID {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("the session is listed %d times, want once: %+v", len(matched), entries)
+	}
+	if state, _ := matched[0]["state"].(string); state != db.RedteamStateActive {
+		t.Fatalf("state = %q, want active", state)
+	}
+	// host and kind still come from the row, not from the newest fact.
+	if host, _ := matched[0]["host"].(string); host != "127.0.0.1" {
+		t.Fatalf("host = %q, want the row's host", host)
+	}
+}
