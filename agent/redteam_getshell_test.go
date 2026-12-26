@@ -1701,7 +1701,28 @@ func TestGetShellCloseRetiresTheHeldCapability(t *testing.T) {
 	if got := liveHeldCapabilities(t, store); len(got) != 0 {
 		t.Fatalf("the held capability was not retired by the close: %v", got)
 	}
-	if got := activeFootholdFacts(t, store); len(got) != 0 {
-		t.Fatalf("an active foothold fact survived the close: %v", got)
+	// The open-time foothold fact is history and is never rewritten; the closing
+	// fact is the record readers pick, because it is the newest for this session.
+	facts, err := store.FactsBySubtype(db.FactSubtypeFoothold)
+	if err != nil {
+		t.Fatalf("read foothold facts: %v", err)
+	}
+	newest := ""
+	for _, n := range facts {
+		if isInactiveChainNode(n) {
+			continue
+		}
+		var p struct {
+			SessionID int64  `json:"session_id"`
+			State     string `json:"state"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil || p.SessionID != out.SessionID {
+			continue
+		}
+		newest = p.State // facts are newest-first
+		break
+	}
+	if newest != db.RedteamStateClosed {
+		t.Fatalf("the newest foothold fact for the closed session says %q", newest)
 	}
 }
