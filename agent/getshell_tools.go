@@ -105,6 +105,11 @@ func redteamSessionURLWithQuery(rawURL string) (*url.URL, error) {
 
 // --- settlement ---
 
+// factRetiredState is the state a fact moves to when it is retired. ck_node_state
+// allows 'superseded' only for digests, so a fact is dismissed instead; readers
+// treat it as inactive exactly the same way.
+const factRetiredState = "dismissed"
+
 // redteamSettlement is the outcome of closing one session.
 type redteamSettlement struct {
 	State   string
@@ -259,7 +264,7 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 	} else if sess.CapabilityNodeID > 0 {
 		// Retire the held capability itself: a closed session must stop looking like
 		// a held power to the goal gate, the chain perceptor and the overview.
-		if err := st.store.SetNodeState(sess.CapabilityNodeID, "superseded"); err != nil {
+		if err := st.store.SetNodeState(sess.CapabilityNodeID, factRetiredState); err != nil {
 			warnings = append(warnings, "the held capability could not be retired: "+err.Error())
 		}
 	}
@@ -783,7 +788,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 			if id <= 0 {
 				continue
 			}
-			if err := t.ts.SetNodeState(id, "superseded"); err != nil {
+			if err := t.ts.SetNodeState(id, factRetiredState); err != nil {
 				out.Note = strings.TrimSpace(out.Note + "; a rolled-back fact could not be retired: " + err.Error())
 			}
 		}
@@ -1564,12 +1569,16 @@ func RedteamSettleTask(ctx context.Context, handle *db.DB, store WireRecorder, t
 	if handle == nil {
 		return 0, 0, ""
 	}
-	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
-	sessions, err := RedteamSessionsForTask(settleCtx, handle, taskID, []string{db.RedteamStateActive})
+	// The listing gets its own budget: a settlement deadline that has already passed
+	// must still produce the list of sessions it is going to report as unsettled.
+	listCtx, cancelList := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	sessions, err := RedteamSessionsForTask(listCtx, handle, taskID, []string{db.RedteamStateActive})
+	cancelList()
 	if err != nil {
 		return 0, 0, "the task's GetShell sessions could not be read: " + err.Error()
 	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
 	var residue []string
 	for i, sess := range sessions {
 		if settleCtx.Err() != nil {

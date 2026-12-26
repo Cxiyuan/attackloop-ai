@@ -1258,6 +1258,23 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 			if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
 				t.Fatalf("%d sessions stayed active", len(sessions))
 			}
+			// A held capability must not keep a live node: ck_node_state only allows
+			// 'superseded' for digests, so the retirement state has to be 'dismissed'.
+			nodes, err := store.FactsBySubtype(db.FactSubtypeCapability)
+			if err != nil {
+				t.Fatalf("read capability facts: %v", err)
+			}
+			for _, n := range nodes {
+				if isInactiveChainNode(n) {
+					continue
+				}
+				var p struct {
+					Status string `json:"status"`
+				}
+				if json.Unmarshal(n.Payload, &p) == nil && p.Status == "held" {
+					t.Fatalf("a held capability kept a live node: %d (state %q)", n.ID, n.State)
+				}
+			}
 		}},
 		// The open audit row fails last: the foothold and the capability already
 		// exist and must both be retired.
