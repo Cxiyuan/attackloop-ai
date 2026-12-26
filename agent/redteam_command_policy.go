@@ -110,17 +110,61 @@ var redteamBinDirs = map[string]bool{
 // path argument such as /etc/passwd is data, not a command; /usr/bin/passwd is a
 // command.
 func redteamProgramCandidate(tok string) (string, bool) {
-	if !strings.Contains(tok, "/") {
-		return tok, tok != ""
+	// The path is resolved the way the kernel would before deciding whether this is a
+	// program: /usr/bin/../bin/rm and /bin/./rm are both rm, and sub/../rm is a
+	// relative rm.
+	cleaned := path.Clean(tok)
+	if !strings.Contains(cleaned, "/") {
+		return cleaned, cleaned != "" && cleaned != "."
 	}
-	dir := path.Dir(tok)
+	base := path.Base(cleaned)
+	dir := path.Dir(cleaned)
 	if redteamBinDirs[dir] {
-		return path.Base(tok), true
+		return base, true
 	}
-	if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") {
-		return path.Base(tok), true
+	if strings.HasPrefix(cleaned, "./") || strings.HasPrefix(cleaned, "../") {
+		return base, true
+	}
+	// A home-relative or traversal path to a dangerous program is still that program.
+	if !redteamDangerousProgramName(base) {
+		return "", false
+	}
+	if strings.HasPrefix(cleaned, "~/") || strings.Contains(tok, "..") {
+		return base, true
 	}
 	return "", false
+}
+
+// redteamSwitchPrograms are decided by a dedicated rule rather than a table entry.
+// They are still "dangerous names", so a home-relative or traversal path to one is
+// treated as that program.
+var redteamSwitchPrograms = map[string]bool{
+	"rm": true, "dd": true, "chmod": true, "chown": true, "chgrp": true,
+	"install": true, "find": true, "tar": true, "zip": true, "base64": true,
+	"xxd": true, "openssl": true, "systemctl": true, "service": true, "init": true,
+}
+
+// redteamDangerousProgramName reports whether a base name is one the policy refuses.
+func redteamDangerousProgramName(base string) bool {
+	if _, ok := redteamPrivilegedPrograms[base]; ok {
+		return true
+	}
+	if _, ok := redteamDestructivePrograms[base]; ok {
+		return true
+	}
+	if _, ok := redteamPersistencePrograms[base]; ok {
+		return true
+	}
+	if _, ok := redteamOutboundPrograms[base]; ok {
+		return true
+	}
+	if _, ok := redteamMassPrograms[base]; ok {
+		return true
+	}
+	if redteamShellPrograms[base] || redteamSwitchPrograms[base] {
+		return true
+	}
+	return strings.HasPrefix(base, "mkfs")
 }
 
 // redteamWriterPrograms write to their destination argument, so a raw block
@@ -256,8 +300,12 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 	case "chown", "chgrp":
 		return redteamOwnershipRefusal(prog, args)
 	case "systemctl", "service":
-		if sub := redteamFirstWord(args); sub == "enable" || sub == "preset" || sub == "reenable" {
-			return "persistence", prog + " " + sub + " makes the foothold durable"
+		// `systemctl enable x` and `service x enable` both carry the subcommand as a
+		// bare word; any other subcommand (status/start/stop) is allowed.
+		for _, a := range []string{"enable", "reenable", "preset"} {
+			if redteamContains(args, a) {
+				return "persistence", prog + " " + a + " makes the foothold durable"
+			}
 		}
 	case "init":
 		if redteamFirstWord(args) == "0" || redteamFirstWord(args) == "6" {
@@ -284,12 +332,17 @@ func redteamTokenRefusal(tokens []string, i int) (category, reason string) {
 			return "destructive", "a decoded payload is piped into a shell"
 		}
 	}
+	if prog == "openssl" && redteamContains(args, "s_client") {
+		return "outbound", "openssl s_client reaches another host"
+	}
 	if redteamInterpreter(prog) {
 		if redteamHasFlag(args, "m") && redteamContains(args, "http.server") {
 			return "outbound", prog + " -m http.server serves a reachable endpoint"
 		}
-		if redteamContains(args, "s_client") {
-			return "outbound", "openssl s_client reaches another host"
+		// `bash -i` / `sh -i` is an interactive shell: without a session it is the
+		// shape of a reverse shell.
+		if redteamHasFlag(args, "i") && !redteamHasFlag(args, "c") {
+			return "outbound", prog + " -i opens an interactive shell"
 		}
 	}
 	return "", ""
@@ -307,18 +360,6 @@ func redteamInterpreter(prog string) bool {
 		return true
 	}
 	return false
-}
-
-// redteamWindow returns at most n tokens after i.
-func redteamWindow(tokens []string, i, n int) []string {
-	if i >= len(tokens) {
-		return nil
-	}
-	end := i + n
-	if end > len(tokens) {
-		end = len(tokens)
-	}
-	return tokens[i:end]
 }
 
 // redteamFirstWord is the first argument that is not a flag.
@@ -462,6 +503,12 @@ func redteamModeRefusal(prog string, args []string) (category, reason string) {
 			}
 		}
 	} else {
+		// --reference copies the mode of another file, which may already be setuid.
+		for _, a := range args {
+			if strings.HasPrefix(a, "--reference") {
+				return "privilege_escalation", "chmod --reference copies a mode the policy cannot see"
+			}
+		}
 		// chmod's syntax is `chmod [flags] mode file...`: only the first non-flag
 		// argument is a mode. A file name that happens to contain an "s" is not.
 		for _, a := range args {

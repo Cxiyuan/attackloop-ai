@@ -1158,27 +1158,29 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	}
 	out := &getshellExecOutput{SessionID: in.SessionID, ExchangeIDs: []string{}}
 	now := time.Now()
-	if sess.State != db.RedteamStateActive {
-		// The session is resolved, so every refusal from here on is audited.
-		if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:not_active"); warning != "" {
+	// refuse sets the outcome first and only then appends what could not be recorded,
+	// so no path claims "audited" or "marked stale" when the write actually failed.
+	refuse := func(status, reason, auditStatus string) {
+		out.Status, out.Reason = status, reason
+		if warning := auditExecRefusal(ctx, handle, sess, in.Command, auditStatus); warning != "" {
 			out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
 		}
-		out.Status, out.Reason = "refused", "the session is "+sess.State+", not active"
+	}
+	if sess.State != db.RedteamStateActive {
+		// The session is resolved, so every refusal from here on is audited.
+		refuse("refused", "the session is "+sess.State+", not active", "refused:not_active")
 		return out, nil
 	}
 	if redteamSessionExpired(sess, now) {
 		if err := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); err != nil {
-			out.Reason = "the expired session could not be marked stale (" + err.Error() + "); it may still look active"
+			refuse("refused", "the session expired but could not be marked stale ("+err.Error()+"); it may still answer getshell_exec. Close it with "+toolGetShellClose, "refused:expired")
+			return out, nil
 		}
-		if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:expired"); warning != "" {
-			out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
-		}
-		out.Status, out.Reason = "refused", "the session expired; it was marked stale. Open a new one"
+		refuse("refused", "the session expired; it was marked stale. Open a new one", "refused:expired")
 		return out, nil
 	}
 	if category, reason := redteamCommandRefusal(in.Command); category != "" {
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:"+category)
-		out.Status, out.Reason = "refused", reason+"; use ask_operator for this"
+		refuse("refused", reason+"; use ask_operator for this", "refused:"+category)
 		return out, nil
 	}
 	// The execution slot is reserved atomically (count and insert in one
@@ -1188,10 +1190,7 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		in.Command, db.MaxRedteamExecPerSession)
 	if err != nil {
 		if errors.Is(err, db.ErrRedteamExecLimit) {
-			if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit"); warning != "" {
-				out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
-			}
-			out.Status, out.Reason = "refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession)
+			refuse("refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession), "refused:exec_limit")
 			return out, nil
 		}
 		return nil, fmt.Errorf("the execution slot could not be reserved: %w", err)
@@ -1217,10 +1216,13 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	// being replayed: the authentication is never cached.
 	seed, err := redteamExchange(execCtx, reader, trafficTask, sess.SeedExchangeID)
 	if err != nil {
-		if serr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); serr != nil {
-			out.Reason = "the session could not be marked stale (" + serr.Error() + "); it may still look active"
-		}
+		stateErr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale)
 		complete("stale:seed_missing", "", 0, nil)
+		if stateErr != nil {
+			out.Status = "stale"
+			out.Reason = "the seed exchange is gone and the session could not be marked stale (" + stateErr.Error() + "); it may still look active. Close it with " + toolGetShellClose
+			return out, nil
+		}
 		out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
 		return out, nil
 	}
