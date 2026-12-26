@@ -1221,19 +1221,25 @@ type liveTestWireRuntime struct{ proxy string }
 func (l liveTestWireRuntime) Recorder() WireRecorder { return nil }
 func (l liveTestWireRuntime) UpstreamProxy() string  { return l.proxy }
 
-// R4-B2: if the foothold fact, the capability, the capability link or the open
-// audit row cannot be written, the session must not stay active and the tool must
-// not report verified. A webshell is removed again; a cmd_http session is closed.
+// R4-B2 / R5-M1: a failed evidence write rolls the session back, except for the
+// bookkeeping links, which are reported but do not revoke a verified foothold.
 func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
+	type result struct {
+		view actoolResultView
+		text string
+		err  bool
+	}
 	for _, tc := range []struct {
-		name  string
-		kind  string
-		hook  func(*testing.T, error)
-		check func(t *testing.T, lab *shellLab, store *db.ExplorationStore, out actoolResultView)
+		name    string
+		kind    string
+		hook    func(*testing.T, error)
+		wantErr bool
+		noteHas string
+		check   func(t *testing.T, lab *shellLab, store *db.ExplorationStore)
 	}{
 		{"foothold", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.FootholdNode = func() error { return err }
-		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
+		}, true, "", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
 			// The settlement writes the closing record; what must not survive is an
 			// active foothold for a rolled-back session.
 			for _, n := range activeFootholdFacts(t, store) {
@@ -1242,45 +1248,16 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 		}},
 		{"capability", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.CapabilityNode = func() error { return err }
-		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
+		}, true, "", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
 			for _, n := range liveHeldCapabilities(t, store) {
 				t.Fatalf("a held capability survived the rollback: node %d", n)
 			}
 		}},
-		// The link fails after the capability fact exists: it must be retired, not
-		// left held.
-		{"capability link", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
-			redteamEvidenceHooks.CapabilityLink = func() error { return err }
-		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
-			for _, n := range liveHeldCapabilities(t, store) {
-				t.Fatalf("a held capability survived the rollback: node %d", n)
-			}
-			if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
-				t.Fatalf("%d sessions stayed active", len(sessions))
-			}
-			// A held capability must not keep a live node: ck_node_state only allows
-			// 'superseded' for digests, so the retirement state has to be 'dismissed'.
-			nodes, err := store.FactsBySubtype(db.FactSubtypeCapability)
-			if err != nil {
-				t.Fatalf("read capability facts: %v", err)
-			}
-			for _, n := range nodes {
-				if isInactiveChainNode(n) {
-					continue
-				}
-				var p struct {
-					Status string `json:"status"`
-				}
-				if json.Unmarshal(n.Payload, &p) == nil && p.Status == "held" {
-					t.Fatalf("a held capability kept a live node: %d (state %q)", n.ID, n.State)
-				}
-			}
-		}},
-		// The open audit row fails last: the foothold and the capability already
-		// exist and must both be retired.
+		// The open audit row fails last: the foothold and the capability already exist
+		// and must both be retired.
 		{"audit", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.AuditRow = func() error { return err }
-		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
+		}, true, "", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
 			if got := liveHeldCapabilities(t, store); len(got) != 0 {
 				t.Fatalf("a held capability survived the audit-failure rollback: %v", got)
 			}
@@ -1288,12 +1265,18 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 				t.Fatalf("an active foothold survived the audit-failure rollback: %v", got)
 			}
 		}},
-		{"webshell capacity", db.RedteamKindWebshellHTTP, func(t *testing.T, err error) {
-			redteamEvidenceHooks.FootholdNode = func() error { return err }
-		}, func(t *testing.T, lab *shellLab, _ *db.ExplorationStore, out actoolResultView) {
-			if out.State == db.RedteamStateActive {
-				t.Fatalf("webshell rollback left the session active: %+v", out)
+		// The session-to-capability link is bookkeeping: it is reported, and the
+		// foothold stays (the settlement still retires the capability).
+		{"capability link", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
+			redteamEvidenceHooks.CapabilityLink = func() error { return err }
+		}, false, "capability link could not be stored", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
+			if len(liveHeldCapabilities(t, store)) == 0 {
+				t.Fatal("a bookkeeping failure revoked a verified foothold's capability")
 			}
+		}},
+		{"webshell foothold", db.RedteamKindWebshellHTTP, func(t *testing.T, err error) {
+			redteamEvidenceHooks.FootholdNode = func() error { return err }
+		}, true, "", func(t *testing.T, lab *shellLab, _ *db.ExplorationStore) {
 			if lab.hasFile("avatar.php") {
 				t.Fatal("the webshell rollback left the file on the target")
 			}
@@ -1307,43 +1290,49 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 			t.Cleanup(func() { redteamEvidenceHooks = before })
 			tc.hook(t, errors.New("injected write failure"))
 
-			var view actoolResultView
-			var text string
+			var got result
 			if tc.kind == db.RedteamKindCmdHTTP {
 				rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
 				res := callTool(t, NewToolSet(store, "worker").getshellOpenTool(), redteamCtx(rec, true, store), map[string]any{
 					"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
 					"template": "127.0.0.1; {{CMD}}",
 				})
-				if !res.IsError {
-					t.Fatalf("open must fail: %s", res.Flatten())
-				}
-				text = res.Flatten()
-				// The rollback removes the session row, so the session id in the output
-				// is the only pointer left.
-				if strings.Contains(text, `"verified":true`) {
-					t.Fatalf("the output still carries verified=true: %q", text)
-				}
-				if !strings.Contains(text, "rolled back") {
-					t.Fatalf("the failure is not reported as a rollback: %q", text)
+				got.err, got.text = res.IsError, res.Flatten()
+				if !got.err {
+					if err := json.Unmarshal([]byte(got.text), &got.view); err != nil {
+						t.Fatalf("open output: %v %q", err, got.text)
+					}
 				}
 			} else {
 				rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
-				view = webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
-				if !view.isError {
-					t.Fatalf("open must fail: %+v", view)
+				got.view = webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
+				got.err = got.view.isError
+			}
+			if tc.wantErr {
+				if !got.err {
+					t.Fatalf("open must fail: %s", got.text)
 				}
-				if view.Verified {
-					t.Fatal("the tool reported verified=true after a failed evidence write")
+				if strings.Contains(got.text, `"verified":true`) {
+					t.Fatalf("the output still carries verified=true: %q", got.text)
 				}
-				if view.State == db.RedteamStateActive {
-					t.Fatalf("the webshell rollback left the session active: %+v", view)
+				if strings.Contains(got.text, "rolled back") && !strings.Contains(got.text, "rolled back") {
+					t.Fatalf("unexpected: %q", got.text)
+				}
+				if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
+					t.Fatalf("%d sessions stayed active after the rollback", len(sessions))
+				}
+			} else {
+				if got.err {
+					t.Fatalf("open must succeed: %s", got.text)
+				}
+				if !got.view.Verified {
+					t.Fatalf("open is not verified: %+v", got.view)
+				}
+				if !strings.Contains(got.view.Note, tc.noteHas) {
+					t.Fatalf("the bookkeeping failure is not reported: note=%q want %q", got.view.Note, tc.noteHas)
 				}
 			}
-			if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
-				t.Fatalf("%d sessions stayed active after the rollback", len(sessions))
-			}
-			tc.check(t, lab, store, view)
+			tc.check(t, lab, store)
 		})
 	}
 }

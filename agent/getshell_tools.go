@@ -983,20 +983,24 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	}
 	out.CapabilityID = capID
 	sess.CapabilityNodeID = capID
+	// The link from the session row to the capability and the lineage edges are
+	// bookkeeping, not evidence: a failure is reported to the model and the operator
+	// but does not revoke a foothold that was verified. The settlement retires the
+	// capability through the in-memory id even when this write failed.
+	note := func(text string) { out.Note = strings.TrimSpace(out.Note + "; " + text) }
 	if redteamEvidenceHooks.CapabilityLink != nil {
 		if err := redteamEvidenceHooks.CapabilityLink(); err != nil {
-			return fmt.Errorf("the capability link could not be stored: %w", err)
+			note("the session's capability link could not be stored: " + err.Error())
 		}
-	}
-	if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
-		return fmt.Errorf("the session is open but the capability link could not be stored: %w", err)
+	} else if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
+		note("the session's capability link could not be stored: " + err.Error())
 	}
 	if err := t.ts.Link(footholdID, db.RelDerivedFrom, capID); err != nil {
-		return fmt.Errorf("the foothold could not be linked to the capability: %w", err)
+		note("the foothold could not be linked to the capability: " + err.Error())
 	}
 	if intent > 0 {
 		if err := t.ts.Link(intent, db.RelYields, capID); err != nil {
-			return fmt.Errorf("the capability could not be linked to the intent: %w", err)
+			note("the capability could not be linked to the intent: " + err.Error())
 		}
 	}
 	if redteamEvidenceHooks.AuditRow != nil {
