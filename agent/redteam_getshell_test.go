@@ -1265,13 +1265,16 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 				t.Fatalf("an active foothold survived the audit-failure rollback: %v", got)
 			}
 		}},
-		// The session-to-capability link is bookkeeping: it is reported, and the
-		// foothold stays (the settlement still retires the capability).
+		// The session-to-capability link is fatal: without it the close path (which
+		// reloads the row from the database) could never retire the held capability.
 		{"capability link", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.CapabilityLink = func() error { return err }
-		}, false, "capability link could not be stored", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
-			if len(liveHeldCapabilities(t, store)) == 0 {
-				t.Fatal("a bookkeeping failure revoked a verified foothold's capability")
+		}, true, "", func(t *testing.T, _ *shellLab, store *db.ExplorationStore) {
+			if got := liveHeldCapabilities(t, store); len(got) != 0 {
+				t.Fatalf("a held capability survived the link-failure rollback: %v", got)
+			}
+			if got := activeFootholdFacts(t, store); len(got) != 0 {
+				t.Fatalf("an active foothold survived the link-failure rollback: %v", got)
 			}
 		}},
 		{"webshell foothold", db.RedteamKindWebshellHTTP, func(t *testing.T, err error) {
@@ -1656,5 +1659,49 @@ func TestRedteamSettleTaskReportsWarningsAndTimeouts(t *testing.T) {
 		if payload.Cleaned || !strings.Contains(payload.Reason, "ran out of time") {
 			t.Fatalf("session %d cleanup payload = %+v", sess.ID, payload)
 		}
+	}
+}
+
+// P0-3: a normal close reloads the session row from the database, so the capability
+// link has to be persisted for the held capability to be retired.
+func TestGetShellCloseRetiresTheHeldCapability(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "GET", lab.URL+"/ping?host=127.0.0.1", nil, nil, 200, nil, "no injection here")
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+	opened := callTool(t, tsx.getshellOpenTool(), ctx, map[string]any{
+		"kind": "cmd_http", "seed_exchange_id": "seed", "param": "host", "in": "query",
+		"template": "127.0.0.1; {{CMD}}",
+	})
+	if opened.IsError {
+		t.Fatalf("open failed: %s", opened.Flatten())
+	}
+	var out struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(opened.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(liveHeldCapabilities(t, store)) != 1 {
+		t.Fatalf("the open did not record exactly one held capability")
+	}
+	// The row must carry the link before close, or close cannot retire anything.
+	sess, err := store.DB().GetRedteamSession(context.Background(), out.SessionID)
+	if err != nil {
+		t.Fatalf("read session: %v", err)
+	}
+	if sess.CapabilityNodeID == 0 {
+		t.Fatal("the session row has no capability link")
+	}
+	if closed := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": out.SessionID}); closed.IsError {
+		t.Fatalf("close failed: %s", closed.Flatten())
+	}
+	if got := liveHeldCapabilities(t, store); len(got) != 0 {
+		t.Fatalf("the held capability was not retired by the close: %v", got)
+	}
+	if got := activeFootholdFacts(t, store); len(got) != 0 {
+		t.Fatalf("an active foothold fact survived the close: %v", got)
 	}
 }

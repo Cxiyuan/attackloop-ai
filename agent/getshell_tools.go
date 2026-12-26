@@ -947,6 +947,8 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 		"evidence_ids": out.EvidenceIDs,
 	}
 	intent := redteamIntent(ctx)
+	// Lineage edges are bookkeeping: a failure is reported, not fatal.
+	note := func(text string) { out.Note = strings.TrimSpace(out.Note + "; " + text) }
 	if redteamEvidenceHooks.FootholdNode != nil {
 		if err := redteamEvidenceHooks.FootholdNode(); err != nil {
 			return fmt.Errorf("the foothold fact could not be written: %w", err)
@@ -958,7 +960,9 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	}
 	out.FootholdID = footholdID
 	if intent > 0 {
-		_ = t.ts.Link(intent, db.RelYields, footholdID)
+		if err := t.ts.Link(intent, db.RelYields, footholdID); err != nil {
+			note("the foothold could not be linked to the intent: " + err.Error())
+		}
 	}
 	capPayload := map[string]any{
 		"subtype":      db.FactSubtypeCapability,
@@ -983,17 +987,16 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	}
 	out.CapabilityID = capID
 	sess.CapabilityNodeID = capID
-	// The link from the session row to the capability and the lineage edges are
-	// bookkeeping, not evidence: a failure is reported to the model and the operator
-	// but does not revoke a foothold that was verified. The settlement retires the
-	// capability through the in-memory id even when this write failed.
-	note := func(text string) { out.Note = strings.TrimSpace(out.Note + "; " + text) }
+	// The session row must point at the capability: getshell_close reloads the row
+	// from the database, so without this link the held capability would never be
+	// retired. It is therefore fatal, unlike the lineage edges below.
 	if redteamEvidenceHooks.CapabilityLink != nil {
 		if err := redteamEvidenceHooks.CapabilityLink(); err != nil {
-			note("the session's capability link could not be stored: " + err.Error())
+			return fmt.Errorf("the session's capability link could not be stored: %w", err)
 		}
-	} else if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
-		note("the session's capability link could not be stored: " + err.Error())
+	}
+	if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
+		return fmt.Errorf("the session's capability link could not be stored: %w", err)
 	}
 	if err := t.ts.Link(footholdID, db.RelDerivedFrom, capID); err != nil {
 		note("the foothold could not be linked to the capability: " + err.Error())

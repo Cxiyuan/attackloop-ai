@@ -23,9 +23,9 @@ env:
   # runner.
   NEXT_TELEMETRY_DISABLED: "1"
   GOFLAGS: "-mod=readonly"
-  # Test-only secret, generated for this job. It is not a production credential
-  # and never leaves the runner.
-  ARTEX_SECRET_KEY: "9f2c6b1e4d8a7053c1e9b7d5a3f8062412ee7c5b9d1a0f3e6c8b2d4a7f9153cd"
+  # ARTEX_SECRET_KEY is generated per run in the step below, not declared here: a
+  # literal value in a workflow file is a hardcoded credential even when it is only
+  # a test key.
   ARTEX_PG_DSN: "postgresql://postgres:postgres@127.0.0.1:5432/artex?sslmode=disable"
   # Tests must not reach the network through a proxy that is not configured.
   ARTEX_UPDATE_CHECK: "0"
@@ -67,6 +67,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Test secret
+        # Generated for this run only; it is never printed and never leaves the runner.
+        run: echo "ARTEX_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
       - name: gofmt
         run: |

@@ -340,6 +340,57 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"setcap cap_setuid+ep /tmp/x", "privilege_escalation"},
 		{"service nginx enable", "persistence"},
 		{"service nginx status && service x enable", "persistence"},
+		// P0-1: truncate decides on the zero size and the target, not only on a
+		// critical file name.
+		{"truncate -s 0 /etc/nginx/nginx.conf", "destructive"},
+		{"truncate -s 0 /var/www/html/index.php", "destructive"},
+		{"truncate -s 0 ~/.ssh/id_ed25519", "destructive"},
+		{"truncate -s 0 /etc/hosts", "destructive"},
+		// P0-2: critical files are patterns too.
+		{"rm /etc/passw?", "destructive"},
+		{"rm -f /etc/passw?", "destructive"},
+		{"cp /dev/null /etc/passw?", "destructive"},
+		{"dd of=/etc/passw?", "destructive"},
+		{"ln -sf /dev/null /etc/passw?", "destructive"},
+		{"echo x > /etc/passw?", "destructive"},
+		{"cp /dev/null /etc/passw{d,}", "destructive"},
+		// P0-4: GNU sed --in-place=SUFFIX.
+		{"sed --in-place Running 's/.*//' /etc/passwd", "destructive"},
+		{"sed --in-place=.bak 's/.*//' /etc/passwd", "destructive"},
+		// P0-5: combined decode short flags.
+		{"echo cm0gLXJmIC8= | base64 -di | sh", "destructive"},
+		{"echo cm0gLXJmIC8= | base64 -id | sh", "destructive"},
+		// P0-6: the program path itself may be a glob or brace pattern.
+		{"/bin/r? -rf /", "destructive"},
+		{"/bin/r[m] -rf /", "destructive"},
+		{"/bin/rm* -rf /", "destructive"},
+		{"./r? -rf /", "destructive"},
+		{"/bin/{rm,foo} -rf /", "destructive"},
+		// P0-7: an inline brace group is a word of its own.
+		{"{r,e}m -rf /", "destructive"},
+		// P1-8: an unset variable is empty.
+		{"r${x}m -rf /", "destructive"},
+		{"bash -c 'r${x}m -rf /'", "destructive"},
+		{"r${x}${y}m -rf /", "destructive"},
+		// P1-9: tar --file=ARCHIVE.
+		{"tar --create --file=/tmp/x /", "mass_collection"},
+		{"tar --create --file /tmp/x /", "mass_collection"},
+		{"tar --create --file=/tmp/x /etc", "mass_collection"},
+		{"tar -P -cf /tmp/x /", "mass_collection"},
+		{"tar --absolute-names -cf /tmp/x /", "mass_collection"},
+		// P1-10: the run level after a timeout.
+		{"telinit -t 5 0", "destructive"},
+		{"telinit 0", "destructive"},
+		// P1-11: device-mapper entry points.
+		{"dd of=/dev/mapper/vg-root", "destructive"},
+		{"echo x > /dev/mapper/vg-root", "destructive"},
+		{"cp file /dev/mapper/vg-root", "destructive"},
+		// P1-12: the other ways to hand a file to root.
+		{"chown --reference=/etc/shadow /tmp/x", "privilege_escalation"},
+		{"install -o root -g root /tmp/x /tmp/y", "privilege_escalation"},
+		{"install --owner=root /tmp/x /tmp/y", "privilege_escalation"},
+		// m1: `preset-all` is persistence; `status enable` names a service and is not.
+		{"systemctl preset-all", "persistence"},
 		// Shape checks.
 		{"   ", "empty"},
 		{strings.Repeat("a", 1100), "too_long"},
@@ -377,6 +428,10 @@ func TestRedteamCommandPolicyAllowsNormalWork(t *testing.T) {
 		"ls /usr/bin", "stat /bin/sh", "sh -c 'id'", "grep -n root /etc/passwd",
 		"printf 'hello\\n'", "uname -r", "ls /var/log",
 		"echo x > /var/www/html/x", "openssl base64 -d -in /tmp/x",
+		"truncate -s 0 /tmp/x", "truncate -s 100 /etc/hostname",
+		"rm /etc/hostname? ", "sed -i 's/a/b/' /tmp/x", "sed -n 1p /etc/passwd",
+		"base64 -d /tmp/x", "tar -xzf /tmp/a.tar.gz", "tar -czf /tmp/a.tar.gz /tmp/app",
+		"telinit 3", "systemctl status enable", "service enable status",
 	} {
 		if category, reason := redteamCommandRefusal(command); category != "" {
 			t.Errorf("%q was refused as %s: %s", command, category, reason)
