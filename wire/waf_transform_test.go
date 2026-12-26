@@ -197,14 +197,30 @@ func TestApplyWAFProtocolVariantKeepsQueryRewrite(t *testing.T) {
 	}
 }
 
-// A variant that moved the authority or the path is refused rather than sent.
-func TestApplyWAFProtocolVariantRefusesAuthorityChange(t *testing.T) {
+// A baseline on another authority is refused, and a benign baseline on another
+// route of the same origin still lets the variant work: the query is the only
+// thing a variant may rewrite.
+func TestApplyWAFProtocolVariantAuthorityRules(t *testing.T) {
 	req := formRequest("q=1")
-	// ApplyWAFProtocolVariantWithBaseline pins the compiled request to the caller's
-	// authority, so a mismatch can only come from a malformed baseline.
 	other := formRequest("q=2")
 	other.URL = "http://other.example.com/search?q=2"
 	if _, err := ApplyWAFProtocolVariantWithBaseline(WAFCharsetIBM037, req, other); err == nil {
 		t.Fatal("a baseline on another authority must be refused")
+	}
+	req.URL = "http://shop.example.com/search?q=UNION%20SELECT&x=1"
+	req.Body = nil
+	req.Method = "GET"
+	otherRoute := formRequest("q=2")
+	otherRoute.Method, otherRoute.Body = "GET", nil
+	otherRoute.URL = "http://shop.example.com/other?q=hello&x=1"
+	out, err := ApplyWAFProtocolVariantWithBaseline(WAFHPPQueryBenignFirst, req, otherRoute)
+	if err != nil {
+		t.Fatalf("a benign baseline on another route must still compile: %v", err)
+	}
+	if !strings.Contains(out.URL, "/search?") {
+		t.Fatalf("the path was not pinned to the caller's request: %q", out.URL)
+	}
+	if got := strings.Count(out.URL, "q="); got != 2 {
+		t.Fatalf("query = %q, want the parameter duplicated", out.URL)
 	}
 }

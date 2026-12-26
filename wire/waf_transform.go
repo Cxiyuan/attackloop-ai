@@ -122,19 +122,22 @@ func ApplyWAFProtocolVariantWithBaseline(variant string, req, benign RawHTTPRequ
 		return RawHTTPRequest{}, fmt.Errorf("variant %q compiled to %d requests, expected 1", variant, len(compiled))
 	}
 	out := compiled[0].Request
-	// The variant may legitimately rewrite the query (the HPP variants duplicate a
-	// parameter) while the authority and the path stay pinned to the caller's
-	// request. Overwriting the URL unconditionally silently dropped that rewrite.
+	// A variant may legitimately rewrite the query (the HPP variants duplicate a
+	// parameter), while scheme, host, port and path always stay the caller's. Take
+	// the query from the compiled request and everything else from the caller, so a
+	// benign baseline on another route of the same origin cannot break the variant
+	// and a rewrite can never move the request.
 	got, gerr := url.Parse(out.URL)
 	want, werr := url.Parse(req.URL)
 	if gerr != nil || werr != nil {
 		out.URL = req.URL
 		return out, nil
 	}
-	if !strings.EqualFold(got.Scheme, want.Scheme) || !strings.EqualFold(got.Host, want.Host) ||
-		got.Path != want.Path {
-		return RawHTTPRequest{}, fmt.Errorf("variant %q changed the request authority or path; refusing it", variant)
+	pinned := *want
+	if got.RawQuery != want.RawQuery {
+		pinned.RawQuery = got.RawQuery
 	}
+	out.URL = pinned.String()
 	return out, nil
 }
 

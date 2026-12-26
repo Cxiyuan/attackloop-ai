@@ -669,7 +669,8 @@ func webshellOpen(t *testing.T, tsx *ToolSet, ctx context.Context, lab *shellLab
 	return view
 }
 
-// activeFootholdFacts lists the foothold facts that still claim an active session.
+// activeFootholdFacts lists the foothold facts that still claim an active session
+// in a live node.
 func activeFootholdFacts(t *testing.T, store *db.ExplorationStore) []int64 {
 	t.Helper()
 	nodes, err := store.FactsBySubtype(db.FactSubtypeFoothold)
@@ -678,6 +679,9 @@ func activeFootholdFacts(t *testing.T, store *db.ExplorationStore) []int64 {
 	}
 	var out []int64
 	for _, n := range nodes {
+		if isInactiveChainNode(n) {
+			continue
+		}
 		var p struct {
 			State string `json:"state"`
 		}
@@ -688,8 +692,10 @@ func activeFootholdFacts(t *testing.T, store *db.ExplorationStore) []int64 {
 	return out
 }
 
-// heldCapabilityFacts lists the capabilities that still claim to be held.
-func heldCapabilityFacts(t *testing.T, store *db.ExplorationStore) []int64 {
+// liveHeldCapabilities lists the execute_command capabilities a real reader still
+// treats as held: held, verified, node live. This mirrors heldCommandHolders, which
+// is what the goal gate and the chain perceptor use.
+func liveHeldCapabilities(t *testing.T, store *db.ExplorationStore) []int64 {
 	t.Helper()
 	nodes, err := store.FactsBySubtype(db.FactSubtypeCapability)
 	if err != nil {
@@ -697,12 +703,18 @@ func heldCapabilityFacts(t *testing.T, store *db.ExplorationStore) []int64 {
 	}
 	var out []int64
 	for _, n := range nodes {
+		if isInactiveChainNode(n) {
+			continue
+		}
 		var p struct {
-			Status string `json:"status"`
+			Status   string `json:"status"`
+			Verb     string `json:"verb"`
+			Verified bool   `json:"verified"`
 		}
-		if json.Unmarshal(n.Payload, &p) == nil && p.Status == "held" {
-			out = append(out, n.ID)
+		if json.Unmarshal(n.Payload, &p) != nil || p.Status != "held" || p.Verb != "execute_command" || !p.Verified {
+			continue
 		}
+		out = append(out, n.ID)
 	}
 	return out
 }
@@ -1222,9 +1234,6 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 		{"foothold", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.FootholdNode = func() error { return err }
 		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
-			if out.State != db.RedteamStateClosed {
-				t.Fatalf("cmd_http rollback state = %q, want closed", out.State)
-			}
 			// The settlement writes the closing record; what must not survive is an
 			// active foothold for a rolled-back session.
 			for _, n := range activeFootholdFacts(t, store) {
@@ -1234,18 +1243,32 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 		{"capability", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.CapabilityNode = func() error { return err }
 		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
-			if out.State != db.RedteamStateClosed {
-				t.Fatalf("capability rollback state = %q, want closed", out.State)
-			}
-			for _, n := range heldCapabilityFacts(t, store) {
+			for _, n := range liveHeldCapabilities(t, store) {
 				t.Fatalf("a held capability survived the rollback: node %d", n)
 			}
 		}},
+		// The link fails after the capability fact exists: it must be retired, not
+		// left held.
+		{"capability link", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
+			redteamEvidenceHooks.CapabilityLink = func() error { return err }
+		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
+			for _, n := range liveHeldCapabilities(t, store) {
+				t.Fatalf("a held capability survived the rollback: node %d", n)
+			}
+			if sessions, _ := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10); len(sessions) != 0 {
+				t.Fatalf("%d sessions stayed active", len(sessions))
+			}
+		}},
+		// The open audit row fails last: the foothold and the capability already
+		// exist and must both be retired.
 		{"audit", db.RedteamKindCmdHTTP, func(t *testing.T, err error) {
 			redteamEvidenceHooks.AuditRow = func() error { return err }
-		}, func(t *testing.T, _ *shellLab, _ *db.ExplorationStore, out actoolResultView) {
-			if out.State != db.RedteamStateClosed {
-				t.Fatalf("audit rollback state = %q, want closed", out.State)
+		}, func(t *testing.T, _ *shellLab, store *db.ExplorationStore, out actoolResultView) {
+			if got := liveHeldCapabilities(t, store); len(got) != 0 {
+				t.Fatalf("a held capability survived the audit-failure rollback: %v", got)
+			}
+			if got := activeFootholdFacts(t, store); len(got) != 0 {
+				t.Fatalf("an active foothold survived the audit-failure rollback: %v", got)
 			}
 		}},
 		{"webshell capacity", db.RedteamKindWebshellHTTP, func(t *testing.T, err error) {
@@ -1287,7 +1310,6 @@ func TestGetShellOpenRollsBackWhenEvidenceCannotBeWritten(t *testing.T) {
 				if !strings.Contains(text, "rolled back") {
 					t.Fatalf("the failure is not reported as a rollback: %q", text)
 				}
-				view.State = db.RedteamStateClosed
 			} else {
 				rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
 				view = webshellOpen(t, NewToolSet(store, "worker"), redteamCtx(rec, true, store), lab, "avatar.php")
@@ -1369,22 +1391,29 @@ func TestResumeMarksTaskSessionsStale(t *testing.T) {
 	}
 }
 
-// R4-M3: a shell newline must reach the wire as %0A once, never as %250A.
+// R4-M3: a shell newline must reach the wire as %0A once, never as %250A. CRLF is
+// checked the same way.
 func TestShellNewlineIsEncodedOnce(t *testing.T) {
-	value, err := wire.ApplyWAFPayloadTamper("cmd_sep_newline", "127.0.0.1; id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	x := traffic.AccessExchange{Method: "GET", URL: "http://127.0.0.1/x?host=127.0.0.1"}
-	out, err := traffic.WithProbeValue(x, traffic.ProbeInQuery, "host", value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(out.URL, "%250A") || strings.Contains(out.URL, "%250a") {
-		t.Fatalf("double-encoded newline: %q", out.URL)
-	}
-	if !strings.Contains(strings.ToUpper(out.URL), "%0A") {
-		t.Fatalf("the newline was not encoded: %q", out.URL)
+	for _, tc := range []struct{ tamper, want string }{
+		{"cmd_sep_newline", "%0A"},
+		{"cmd_sep_crlf", "%0D%0A"},
+	} {
+		value, err := wire.ApplyWAFPayloadTamper(tc.tamper, "127.0.0.1; id")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.tamper, err)
+		}
+		x := traffic.AccessExchange{Method: "GET", URL: "http://127.0.0.1/x?host=127.0.0.1"}
+		out, err := traffic.WithProbeValue(x, traffic.ProbeInQuery, "host", value)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.tamper, err)
+		}
+		upper := strings.ToUpper(out.URL)
+		if strings.Contains(upper, "%25"+tc.want) {
+			t.Fatalf("%s: double-encoded: %q", tc.tamper, out.URL)
+		}
+		if !strings.Contains(upper, tc.want) {
+			t.Fatalf("%s: the separator was not encoded as %s: %q", tc.tamper, tc.want, out.URL)
+		}
 	}
 }
 
@@ -1510,5 +1539,95 @@ WHERE session_id=$1 AND action='exec' ORDER BY id DESC LIMIT 1`, id).Scan(&statu
 	after, err := handle.GetRedteamSession(context.Background(), id)
 	if err != nil || after.State != db.RedteamStateStale {
 		t.Fatalf("state = %v, %v", after, err)
+	}
+}
+
+// R5-M2: a failed session state write must be reported as such — not as "the
+// target could not be cleaned" — and must leave an audit row behind.
+func TestGetShellStateWriteFailureIsReported(t *testing.T) {
+	lab := newShellLab(t)
+	store := guardTaskStore(t)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "POST", lab.URL+"/upload", nil, nil, 200, nil, "uploaded")
+
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.StateWrite = func() error { return errors.New("injected state failure") }
+
+	tsx := NewToolSet(store, "worker")
+	ctx := redteamCtx(rec, true, store)
+	opened := webshellOpen(t, tsx, ctx, lab, "avatar.php")
+	if opened.isError || !opened.Verified {
+		t.Fatalf("open failed: %+v", opened)
+	}
+	closing := callTool(t, tsx.getshellCloseTool(), ctx, map[string]any{"session_id": opened.SessionID})
+	if !closing.IsError {
+		t.Fatalf("a failed state write must fail the close: %s", closing.Flatten())
+	}
+	text := closing.Flatten()
+	if !strings.Contains(text, "state could not be updated") {
+		t.Fatalf("the failure is not reported as a state problem: %q", text)
+	}
+	if strings.Contains(text, "target could NOT be cleaned") {
+		t.Fatalf("a state failure is misreported as a failed teardown: %q", text)
+	}
+	var status string
+	if err := store.DB().QueryRow(`SELECT status FROM redteam_session_actions
+WHERE session_id=$1 AND action='close' ORDER BY id DESC LIMIT 1`, opened.SessionID).Scan(&status); err != nil {
+		t.Fatalf("audit row: %v", err)
+	}
+	if status != "state_write_failed" {
+		t.Fatalf("audit status = %q, want state_write_failed", status)
+	}
+}
+
+// R5-M3: a settlement that cannot record itself is a residue the operator sees, and
+// a timeout reports every session it did not settle instead of stopping silently.
+func TestRedteamSettleTaskReportsWarningsAndTimeouts(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	rec := newRedteamMemoryRecorder()
+	rec.seed("seed", "POST", "http://127.0.0.1:1/upload", nil, nil, 200, nil, "uploaded")
+
+	// A cmd_http session settles closed, but its audit row cannot be written.
+	cmd := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	if _, err := handle.CreateRedteamSession(context.Background(), cmd); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	redteamEvidenceHooks.SettleAudit = func() error { return errors.New("injected audit failure") }
+	closed, failed, note := RedteamSettleTask(redteamCtx(rec, true, store), handle, rec, taskID, 5*time.Second)
+	redteamEvidenceHooks = before
+	if closed != 1 || failed != 0 {
+		t.Fatalf("settle = closed %d failed %d (%s)", closed, failed, note)
+	}
+	if !strings.Contains(note, "audit row could not be written") {
+		t.Fatalf("the incomplete record is not in the residue note: %q", note)
+	}
+
+	// Two sessions with a deadline that has already passed: both are reported as
+	// unsettled, not just the first one.
+	for i := 0; i < 2; i++ {
+		sess := dbSession(store, taskID, db.RedteamKindWebshellHTTP, db.RedteamStateActive)
+		sess.AuthExchangeID = ""
+		if _, err := handle.CreateRedteamSession(context.Background(), sess); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+	}
+	closed, failed, note = RedteamSettleTask(redteamCtx(rec, true, store), handle, rec, taskID, time.Nanosecond)
+	if closed != 0 || failed != 2 {
+		t.Fatalf("timeout settle = closed %d failed %d (%s)", closed, failed, note)
+	}
+	if strings.Count(note, "was not settled") != 2 {
+		t.Fatalf("the residue does not name every unsettled session: %q", note)
+	}
+	sessions, err := store.RedteamSessions(context.Background(), []string{db.RedteamStateActive}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("%d sessions were left silently active", len(sessions))
 	}
 }

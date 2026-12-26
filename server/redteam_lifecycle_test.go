@@ -150,3 +150,45 @@ func TestSwitchOffSettlesEveryActiveSession(t *testing.T) {
 		t.Fatalf("switch-off left %d active sessions", len(sessions))
 	}
 }
+
+// R4-M6 / N6: the switch-off settlement is started by putSettings and announces
+// itself in the operator log. The request may still fail afterwards (the agent
+// rebuild needs a configured LLM), but the settlement must already be running.
+func TestSwitchOffThroughSettingsSettlesSessions(t *testing.T) {
+	s, task, _, _ := newArchiveSandboxFixture(t)
+	s.sandboxClient = &recordingSandboxClient{}
+	s.engine.SetSandbox(s.sandboxClient, sandbox.ModeRequired, "")
+	if _, err := s.m.pg.CreateRedteamSession(context.Background(),
+		redteamLifecycleSession(task.ID, task.ExpID, db.RedteamKindWebshellHTTP)); err != nil {
+		t.Fatalf("create webshell session: %v", err)
+	}
+
+	body := strings.NewReader(`{"redteam_exploitation_enabled": false}`)
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", body)
+	rec := httptest.NewRecorder()
+	s.putSettings(rec, req)
+	// 200 with a configured LLM, 500 without one; the settlement runs either way.
+	if rec.Code != http.StatusOK && rec.Code != http.StatusInternalServerError {
+		t.Fatalf("putSettings: HTTP %d %s", rec.Code, rec.Body.String())
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := s.m.pg.QueryRow(
+			`SELECT count(*) FROM server_logs WHERE tag='redteam' AND text LIKE '%switch off%'`).Scan(&n); err != nil {
+			t.Fatalf("count log lines: %v", err)
+		}
+		sessions, err := s.m.pg.RedteamSessionsByTask(context.Background(), task.ID, []string{db.RedteamStateActive}, 10)
+		if err != nil {
+			t.Fatalf("read sessions: %v", err)
+		}
+		if n > 0 && len(sessions) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the switch-off settlement did not run: log lines=%d active=%d", n, len(sessions))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}

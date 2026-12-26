@@ -93,7 +93,7 @@ jobs:
           go test -count=1 -v ./wire -run 'TestWAF|TestApplyWAF|TestClassifyWAF|TestRecommended'
           go test -count=1 -v ./agent -run 'TestRedteam|TestWAF|TestGetShell|TestShellNewline|TestStartup|TestResume|TestCommandMarker|TestMarkerTokens|TestFoothold|TestApplyWAF'
           go test -count=1 -v ./db -run 'TestCreateRedteamSessionCappedIsAtomic|TestReserveRedteamExecIsAtomic'
-          go test -count=1 -v ./server -run 'TestDeleteTaskSettlesRedteamSessions|TestArchiveTaskSettlesRedteamSessions|TestSwitchOffSettlesEveryActiveSession|TestRedteam' 
+          go test -count=1 -v ./server -run 'TestDeleteTaskSettlesRedteamSessions|TestArchiveTaskSettlesRedteamSessions|TestSwitchOff|TestRedteam' 
 
   web:
     name: web (typecheck, lint, unit, build)

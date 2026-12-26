@@ -681,8 +681,10 @@ func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
 		t.Fatalf("output: %v %q", err, res.Flatten())
 	}
-	// The promise is a bound on the wall clock, not an exact cut-off instant.
-	if elapsed > 3*time.Second {
+	// The promise is a bound on the wall clock, not an exact cut-off instant. A
+	// request already on the wire may finish after the deadline (the per-request
+	// timeout is 15s), so the slack covers at most one in-flight answer.
+	if elapsed > wafBypassTimeout+2*time.Second {
 		t.Fatalf("the call took %v, the budget was %v", elapsed, wafBypassTimeout)
 	}
 	if elapsed < wafBypassTimeout/2 {
@@ -691,8 +693,8 @@ func TestWAFBypassRespectsTheTimeBudget(t *testing.T) {
 	if out.SemanticVerified {
 		t.Fatalf("a budget-cut run claimed a verdict: %+v", out)
 	}
-	if out.Stopped != "timeout" && out.Stopped != "budget" {
-		t.Fatalf("stopped = %q, want timeout or budget", out.Stopped)
+	if out.Stopped != "timeout" {
+		t.Fatalf("stopped = %q, want timeout", out.Stopped)
 	}
 	if out.RequestsSent >= wafBypassMaxRequests {
 		t.Fatalf("requests_sent = %d: the deadline did not cut the run", out.RequestsSent)

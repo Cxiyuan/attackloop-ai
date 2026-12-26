@@ -168,11 +168,26 @@ func (s *Server) redteamStaleTaskSessions(taskID string) {
 	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	n, err := agent.RedteamStaleTaskSessions(ctx, s.m.pg, taskID)
+	// A failed stale-marking would let a resumed task reuse the previous run's
+	// foothold, so retry once and put the failure in front of the operator.
+	var (
+		n   int64
+		err error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		n, err = agent.RedteamStaleTaskSessions(ctx, s.m.pg, taskID)
+		cancel()
+		if err == nil {
+			break
+		}
+		slog.Warn("[redteam] resumed task's sessions could not be marked stale", "task", taskID, "attempt", attempt+1, "err", err)
+		time.Sleep(200 * time.Millisecond)
+	}
 	if err != nil {
-		slog.Warn("[redteam] resumed task's sessions could not be marked stale", "task", taskID, "err", err)
+		s.redteamOperatorLog(context.Background(), fmt.Sprintf(
+			"task %s resumed but its GetShell sessions could not be marked stale (%v): an old session may still answer getshell_exec. Close it with getshell_close",
+			taskID, err))
 		return
 	}
 	if n > 0 {
@@ -264,7 +279,11 @@ func (s *Server) redteamShutdownSettlement() {
 		closed += c
 		failed += f
 	}
-	s.redteamOperatorLog(ctx, fmt.Sprintf(
+	// The summary gets its own context: the outer one may have been spent on slow
+	// targets, and a background run must not end silently.
+	summaryCtx, cancelSummary := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSummary()
+	s.redteamOperatorLog(summaryCtx, fmt.Sprintf(
 		"switch off: settled %d session(s) across %d task(s); %d could not be cleaned and need the operator",
 		closed, len(taskIDs), failed))
 }

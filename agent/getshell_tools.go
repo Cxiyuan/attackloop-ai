@@ -111,6 +111,9 @@ type redteamSettlement struct {
 	Cleaned bool
 	Reason  string
 	Note    string
+	// StateWriteFailed marks a settlement whose state update did not land: the row
+	// may still be active, which is different from a failed teardown.
+	StateWriteFailed bool
 	// Warning lists closing facts, audit rows or links that could not be written.
 	// A settlement that cannot record itself is reported to the operator, never
 	// dropped on the floor.
@@ -166,7 +169,9 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		}
 	}
 	if len(out.ExchangeIDs) > 0 {
-		_ = st.handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs)
+		if err := st.handle.AppendRedteamSessionEvidence(ctx, sess.ID, out.ExchangeIDs); err != nil {
+			out.Warning = strings.TrimSpace(out.Warning + "; the session evidence list could not be updated: " + err.Error())
+		}
 	}
 	state := db.RedteamStateClosed
 	if !cleaned {
@@ -176,12 +181,27 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		"kind": sess.Kind, "cleaned": cleaned, "reason": reason,
 		"previous": json.RawMessage(defaultJSONObject(sess.Cleanup)),
 	})
+	if err := redteamEvidenceHooks.StateWrite(); err != nil {
+		out.State = db.RedteamStateCleanupFailed
+		out.Reason = "the session state could not be updated: " + err.Error()
+		out.StateWriteFailed = true
+		out.Note = "the session state could not be updated; it may still be active"
+		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
+			Action: db.RedteamActionClose, Status: "state_write_failed",
+		}); aerr != nil {
+			out.Warning = "the close audit row could not be written either: " + aerr.Error()
+		}
+		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", err)
+		return out
+	}
 	if err := st.handle.SetRedteamSessionState(ctx, sess.ID, state, payload); err != nil {
 		// The state write failed, so nothing below can describe a settled session.
 		// Still leave an audit row and an operator-visible line behind.
 		out.State = db.RedteamStateCleanupFailed
 		out.Reason = "the session state could not be updated: " + err.Error()
-		out.Note = "the session state could not be updated"
+		out.StateWriteFailed = true
+		out.Note = "the session state could not be updated; it may still be active"
 		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
 			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
 			Action: db.RedteamActionClose, Status: "state_write_failed",
@@ -255,6 +275,12 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 // how a session ended.
 func (st *redteamSettler) writeAudit(ctx context.Context, sess *db.RedteamSession, out redteamSettlement, doCleanup bool) string {
 	var warnings []string
+	if redteamEvidenceHooks.SettleAudit != nil {
+		if err := redteamEvidenceHooks.SettleAudit(); err != nil {
+			warnings = append(warnings, "the close audit row could not be written: "+err.Error())
+			return strings.Join(warnings, "; ")
+		}
+	}
 	if sess.Kind == db.RedteamKindWebshellHTTP && doCleanup {
 		status := "cleaned"
 		if !out.Cleaned {
@@ -754,12 +780,17 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 	sess *db.RedteamSession, out *getshellOpenOutput, cause error) (*getshellOpenOutput, error) {
 	out.Verified = false
 	out.ExpiresAt = ""
-	if out.FootholdID > 0 && t.ts != nil {
-		// The foothold fact was already written when a later step failed. Retire it,
-		// so no reader sees an "active" foothold for a session that was rolled back;
-		// the settlement below writes the closing record.
-		if err := t.ts.SetNodeState(out.FootholdID, "superseded"); err != nil {
-			out.Note = strings.TrimSpace(out.Note + "; the rolled-back foothold fact could not be retired: " + err.Error())
+	if t.ts != nil {
+		// A fact written before the failure must not stay live: no reader may see an
+		// active foothold or a held execute_command capability for a session that was
+		// rolled back. The settlement below writes the closing record.
+		for _, id := range []int64{out.FootholdID, out.CapabilityID} {
+			if id <= 0 {
+				continue
+			}
+			if err := t.ts.SetNodeState(id, "superseded"); err != nil {
+				out.Note = strings.TrimSpace(out.Note + "; a rolled-back fact could not be retired: " + err.Error())
+			}
 		}
 	}
 	rec := WireRecorderFrom(ctx)
@@ -775,6 +806,11 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 		out.Note = strings.TrimSpace(out.Note + "; the session was closed again because its evidence could not be recorded")
 		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v). The session was closed again; open a new one when the record can be written", out.Kind, cause)
 	case db.RedteamStateCleanupFailed:
+		if result.StateWriteFailed {
+			// The evidence write failed and the state could not be recorded either: the
+			// session may still be active, which the operator has to know.
+			return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v) and the session state could not be updated (%s). The session may still be active; close it with %s", out.Kind, cause, result.Reason, toolGetShellClose)
+		}
 		out.Residue = firstNonEmpty(result.Reason, "the teardown did not complete")
 		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v) and the target could NOT be cleaned up (%s). The operator must check the target", out.Kind, cause, out.Residue)
 	}
@@ -859,6 +895,37 @@ var redteamEvidenceHooks struct {
 	FootholdNode   func() error
 	CapabilityNode func() error
 	AuditRow       func() error
+	// StateWrite fails the session state update, so the fail-closed path can be
+	// exercised.
+	StateWrite func() error
+	// CapabilityLink fails SetRedteamSessionCapability, the step after the
+	// capability fact exists.
+	CapabilityLink func() error
+	// SettleAudit fails the close/cleanup audit rows written by the settlement.
+	SettleAudit func() error
+}
+
+// redteamStateCtx is the context for a session state write. It is detached from
+// the caller's deadline: a session that has to be marked stale or closed must be
+// marked even when the request that triggered it already timed out.
+func redteamStateCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
+
+// markRedteamSessionState writes one session state with a detached context and
+// reports a failure instead of swallowing it.
+func markRedteamSessionState(handle *db.DB, sessionID int64, state string) error {
+	if handle == nil {
+		return errors.New("database unavailable")
+	}
+	if redteamEvidenceHooks.StateWrite != nil {
+		if err := redteamEvidenceHooks.StateWrite(); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := redteamStateCtx()
+	defer cancel()
+	return handle.SetRedteamSessionState(ctx, sessionID, state, nil)
 }
 
 // getshellRecordVerified writes the foothold fact, the execute_command
@@ -913,6 +980,12 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 		return fmt.Errorf("the session is open but the execute_command capability could not be recorded: %w", cerr)
 	}
 	out.CapabilityID = capID
+	sess.CapabilityNodeID = capID
+	if redteamEvidenceHooks.CapabilityLink != nil {
+		if err := redteamEvidenceHooks.CapabilityLink(); err != nil {
+			return fmt.Errorf("the capability link could not be stored: %w", err)
+		}
+	}
 	if err := handle.SetRedteamSessionCapability(ctx, sessionID, capID); err != nil {
 		return fmt.Errorf("the session is open but the capability link could not be stored: %w", err)
 	}
@@ -1087,13 +1160,19 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	now := time.Now()
 	if sess.State != db.RedteamStateActive {
 		// The session is resolved, so every refusal from here on is audited.
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:not_active")
+		if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:not_active"); warning != "" {
+			out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
+		}
 		out.Status, out.Reason = "refused", "the session is "+sess.State+", not active"
 		return out, nil
 	}
 	if redteamSessionExpired(sess, now) {
-		_ = handle.SetRedteamSessionState(ctx, sess.ID, db.RedteamStateStale, nil)
-		auditExecRefusal(ctx, handle, sess, in.Command, "refused:expired")
+		if err := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); err != nil {
+			out.Reason = "the expired session could not be marked stale (" + err.Error() + "); it may still look active"
+		}
+		if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:expired"); warning != "" {
+			out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
+		}
 		out.Status, out.Reason = "refused", "the session expired; it was marked stale. Open a new one"
 		return out, nil
 	}
@@ -1109,7 +1188,9 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		in.Command, db.MaxRedteamExecPerSession)
 	if err != nil {
 		if errors.Is(err, db.ErrRedteamExecLimit) {
-			auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit")
+			if warning := auditExecRefusal(ctx, handle, sess, in.Command, "refused:exec_limit"); warning != "" {
+				out.Reason = strings.TrimSpace(out.Reason + "; " + warning)
+			}
 			out.Status, out.Reason = "refused", fmt.Sprintf("this session reached the %d-execution limit; close it and open a new one", db.MaxRedteamExecPerSession)
 			return out, nil
 		}
@@ -1136,7 +1217,9 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	// being replayed: the authentication is never cached.
 	seed, err := redteamExchange(execCtx, reader, trafficTask, sess.SeedExchangeID)
 	if err != nil {
-		_ = handle.SetRedteamSessionState(execCtx, sess.ID, db.RedteamStateStale, nil)
+		if serr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); serr != nil {
+			out.Reason = "the session could not be marked stale (" + serr.Error() + "); it may still look active"
+		}
 		complete("stale:seed_missing", "", 0, nil)
 		out.Status, out.Reason = "stale", "the seed exchange is gone; the session was marked stale"
 		return out, nil
@@ -1167,7 +1250,12 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 		case kind == redteamFailureRateLimited:
 			out.Status, out.Reason = "rate_limited", "a rate limit answered; the session is unchanged"
 		case redteamSessionUnhealthy(kind):
-			_ = handle.SetRedteamSessionState(ctx, sess.ID, db.RedteamStateStale, nil)
+			if serr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); serr != nil {
+				out.Status = "stale"
+				out.Reason = "the session did not answer (" + derr.Error() + ") and could not be marked stale (" + serr.Error() + "); it may still look active"
+				complete(out.Status, "", 0, out.ExchangeIDs)
+				return out, nil
+			}
 			out.Status, out.Reason = "stale", "the session did not answer ("+derr.Error()+"); it was marked stale"
 		default:
 			// A policy or lease refusal sent nothing: the session is still healthy.
@@ -1179,8 +1267,11 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 	if answer.Status >= 400 {
 		status, reason := "http_error", fmt.Sprintf("the session answered status %d; its body is not command output", answer.Status)
 		if sess.Kind == db.RedteamKindWebshellHTTP && answer.Status == 404 {
-			_ = handle.SetRedteamSessionState(ctx, sess.ID, db.RedteamStateStale, nil)
-			out.Status, out.Reason = "stale", "the webshell answers 404, so it is gone; the session was marked stale"
+			if serr := markRedteamSessionState(handle, sess.ID, db.RedteamStateStale); serr != nil {
+				out.Status, out.Reason = "stale", "the webshell answers 404, so it is gone, but the session could not be marked stale ("+serr.Error()+")"
+			} else {
+				out.Status, out.Reason = "stale", "the webshell answers 404, so it is gone; the session was marked stale"
+			}
 		} else {
 			out.Status, out.Reason = status, reason
 		}
@@ -1215,12 +1306,18 @@ func runGetShellExec(ctx context.Context, t *ToolSet, in getshellExecInput) (*ge
 
 // auditExecRefusal records a refused or failed execution without storing the
 // command text.
-func auditExecRefusal(ctx context.Context, handle *db.DB, sess *db.RedteamSession, command, status string) {
-	_, _ = handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+func auditExecRefusal(ctx context.Context, handle *db.DB, sess *db.RedteamSession, command, status string) string {
+	ctx, cancel := redteamStateCtx()
+	defer cancel()
+	if _, err := handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
 		SessionID: sess.ID, TaskID: sess.TaskID, IntentID: redteamIntent(ctx),
 		Action: db.RedteamActionExec, CommandSHA256: redteamHashHex([]byte(command)),
 		CommandLen: len(command), Status: status,
-	})
+	}); err != nil {
+		slog.Error("[redteam] a refused execution could not be audited", "session", sess.ID, "err", err)
+		return "the refusal could not be audited: " + err.Error()
+	}
+	return ""
 }
 
 // getshellExecResult is the request an exec will send plus the exchange whose
@@ -1479,10 +1576,18 @@ func RedteamSettleTask(ctx context.Context, handle *db.DB, store WireRecorder, t
 		return 0, 0, "the task's GetShell sessions could not be read: " + err.Error()
 	}
 	var residue []string
-	for _, sess := range sessions {
+	for i, sess := range sessions {
 		if settleCtx.Err() != nil {
-			failed++
-			residue = append(residue, fmt.Sprintf("session %d (%s on %s) was not settled: cleanup ran out of time", sess.ID, sess.Kind, sess.Host))
+			// Out of time: every session that was not settled is reported, not just the
+			// one the loop stopped on, and each one leaves a row-level trail.
+			for _, rest := range sessions[i:] {
+				failed++
+				reason := "settlement ran out of time"
+				if err := markRedteamSessionCleanupFailed(handle, rest.ID, reason); err != nil {
+					reason += " (and its state could not be recorded: " + err.Error() + ")"
+				}
+				residue = append(residue, fmt.Sprintf("session %d (%s on %s) was not settled: %s", rest.ID, rest.Kind, rest.Host, reason))
+			}
 			break
 		}
 		settler := redteamSettler{
@@ -1492,6 +1597,11 @@ func RedteamSettleTask(ctx context.Context, handle *db.DB, store WireRecorder, t
 			rec:    store,
 		}
 		result := settler.settle(settleCtx, sess, true)
+		if result.Warning != "" {
+			// A settlement that could not record itself is a residue the operator has to
+			// see, even when the session itself ended closed.
+			residue = append(residue, fmt.Sprintf("session %d (%s on %s): %s", sess.ID, sess.Kind, sess.Host, result.Warning))
+		}
 		if result.State == db.RedteamStateClosed {
 			closed++
 			continue
@@ -1503,6 +1613,15 @@ func RedteamSettleTask(ctx context.Context, handle *db.DB, store WireRecorder, t
 		note = "getshell residue: " + strings.Join(residue, "; ")
 	}
 	return closed, failed, note
+}
+
+// markRedteamSessionCleanupFailed records a session that could not be settled in
+// time, so the row says so instead of staying silently active.
+func markRedteamSessionCleanupFailed(handle *db.DB, sessionID int64, reason string) error {
+	payload, _ := json.Marshal(map[string]any{"cleaned": false, "reason": reason})
+	ctx, cancel := redteamStateCtx()
+	defer cancel()
+	return handle.SetRedteamSessionState(ctx, sessionID, db.RedteamStateCleanupFailed, payload)
 }
 
 func firstNonEmpty(values ...string) string {

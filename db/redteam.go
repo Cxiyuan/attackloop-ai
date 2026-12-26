@@ -429,30 +429,6 @@ func (d *DB) CountRedteamSessionActions(ctx context.Context, sessionID int64, ac
 	return n, err
 }
 
-// ExpireRedteamSessions marks every session that is past expires_at as stale,
-// for the states given. It returns how many rows changed. Called at startup so a
-// restart never resumes a foothold.
-func (d *DB) ExpireRedteamSessions(ctx context.Context, states []string) (int64, error) {
-	if d == nil {
-		return 0, errors.New("database unavailable")
-	}
-	if len(states) == 0 {
-		states = []string{RedteamStateActive}
-	}
-	args := make([]any, 0, len(states))
-	placeholders := make([]string, 0, len(states))
-	for _, state := range states {
-		args = append(args, state)
-		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
-	}
-	res, err := d.ExecContext(ctx, `UPDATE redteam_sessions SET state='stale', updated_at=now()
-WHERE expires_at < now() AND state IN (`+strings.Join(placeholders, ",")+`)`, args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
 // DB exposes the handle for task-scoped bookkeeping that is not graph data, such
 // as red-team session rows. Callers must scope every query by exploration or
 // task themselves; this accessor adds no filtering.
@@ -596,9 +572,18 @@ func (d *DB) ReserveRedteamExec(ctx context.Context, sessionID int64, taskID str
 		fmt.Sprintf("redteam-exec:%d", sessionID)); err != nil {
 		return 0, err
 	}
+	// A reservation left "pending" by a process that died is abandoned after the
+	// execution timeout; release it here so it neither blocks the cap forever nor
+	// hides that it never completed.
+	if _, err := tx.ExecContext(ctx, `UPDATE redteam_session_actions SET status='abandoned'
+WHERE session_id=$1 AND action='exec' AND status='pending'
+  AND created_at < now() - interval '2 minutes'`, sessionID); err != nil {
+		return 0, err
+	}
 	var used int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT count(*) FROM redteam_session_actions WHERE session_id=$1 AND action='exec'`,
+		`SELECT count(*) FROM redteam_session_actions
+WHERE session_id=$1 AND action='exec' AND status <> 'abandoned'`,
 		sessionID).Scan(&used); err != nil {
 		return 0, err
 	}
@@ -629,11 +614,19 @@ func (d *DB) CompleteRedteamSessionAction(ctx context.Context, actionID int64, s
 	if d == nil {
 		return errors.New("database unavailable")
 	}
-	_, err := d.ExecContext(ctx, `UPDATE redteam_session_actions
+	res, err := d.ExecContext(ctx, `UPDATE redteam_session_actions
 SET status=$2, output_sha256=$3, output_len=$4,
     exchange_ids = CASE WHEN $5 = '' THEN '{}'::text[] ELSE string_to_array($5, ',') END
 WHERE id=$1`, actionID, status, outputHash, outputLen, joinRedteamEvidence(exchangeIDs))
-	return err
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		// The reservation is gone (deleted session, or a reaper took it): the caller
+		// has to know that this execution is not audited.
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // redteamDigest is the SHA-256 of a command, for the audit row. The command text

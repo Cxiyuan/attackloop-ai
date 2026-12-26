@@ -744,10 +744,27 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// A restart never resumes a foothold: every active GetShell session is marked
 	// stale, not only the expired ones. The shell may be gone and the run that
 	// opened it no longer exists; a stale session can still be closed and cleaned.
-	if n, err := agent.RedteamStaleSessionsOnStartup(context.Background(), pg); err != nil {
-		log.Printf("[redteam] startup session scan failed: %v", err)
-	} else if n > 0 {
-		log.Printf("[redteam] %d active GetShell session(s) marked stale at startup", n)
+	// A restart must not leave an executable foothold behind, so the scan is retried
+	// once; a failure is logged loudly because the sessions stay active until it
+	// succeeds.
+	var (
+		staleScanned int64
+		staleErr     error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		staleScanned, staleErr = agent.RedteamStaleSessionsOnStartup(context.Background(), pg)
+		if staleErr == nil {
+			break
+		}
+		log.Printf("[redteam] startup session scan failed (attempt %d): %v", attempt+1, staleErr)
+		time.Sleep(200 * time.Millisecond)
+	}
+	if staleErr != nil {
+		log.Printf("[redteam] WARNING: active GetShell sessions could not be marked stale; they may still answer getshell_exec until closed")
+		_, _ = pg.InsertLogContext(context.Background(), "error", "redteam",
+			"startup: active GetShell sessions could not be marked stale; they may still answer getshell_exec until closed")
+	} else if staleScanned > 0 {
+		log.Printf("[redteam] %d active GetShell session(s) marked stale at startup", staleScanned)
 	}
 	if m.traffic != nil {
 		m.traffic.BashLoopGuard().SetCaptureEnabled(m.trafficOn)
