@@ -326,7 +326,7 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 			if checkErr == nil {
 				warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
 			}
-			if retired, rerr := st.retireStaleFootholdFacts(sess.ID); rerr != nil {
+			if retired, rerr := st.retireStaleFootholdFacts(sess.ID, out.State); rerr != nil {
 				warnings = append(warnings, "the session's stale foothold facts could not be retired: "+rerr.Error())
 			} else if retired > 0 {
 				warnings = append(warnings, "the session's previous foothold fact was retired instead of superseded by a closing record")
@@ -945,10 +945,16 @@ func (st *redteamSettler) footholdFactForSession(sessionID int64, state string) 
 	return 0, nil
 }
 
-// retireStaleFootholdFacts dismisses the live foothold facts of one session. It is the
-// fallback when the closing record cannot be written: nothing may keep claiming that a
-// closed session still holds a foothold.
-func (st *redteamSettler) retireStaleFootholdFacts(sessionID int64) (int, error) {
+// retireStaleFootholdFacts dismisses the live foothold facts of one session except the
+// record that already states keepState. It is the fallback when the closing record
+// cannot be written: nothing may keep claiming that a closed session still holds a
+// foothold. The closing state itself is kept because an AddNode whose COMMIT was
+// uncertain can report an error and still have written the fact; dismissing that
+// record would leave the open-time "active" fact as the newest one, and the overview
+// would report the stale shape the closing record was written to correct. An empty
+// keepState keeps nothing, so the fallback stays a full retire if a caller ever omits
+// it.
+func (st *redteamSettler) retireStaleFootholdFacts(sessionID int64, keepState string) (int, error) {
 	if st.store == nil {
 		return 0, errors.New("the exploration graph is unavailable")
 	}
@@ -962,9 +968,13 @@ func (st *redteamSettler) retireStaleFootholdFacts(sessionID int64) (int, error)
 			continue
 		}
 		var p struct {
-			SessionID int64 `json:"session_id"`
+			SessionID int64  `json:"session_id"`
+			State     string `json:"state"`
 		}
 		if json.Unmarshal(n.Payload, &p) != nil || p.SessionID != sessionID {
+			continue
+		}
+		if keepState != "" && p.State == keepState {
 			continue
 		}
 		if err := st.store.SetNodeStateChecked(n.ID, factRetiredState); err != nil {
