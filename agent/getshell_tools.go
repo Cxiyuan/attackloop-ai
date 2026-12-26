@@ -181,25 +181,20 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		"kind": sess.Kind, "cleaned": cleaned, "reason": reason,
 		"previous": json.RawMessage(defaultJSONObject(sess.Cleanup)),
 	})
-	if err := redteamEvidenceHooks.StateWrite(); err != nil {
-		out.State = db.RedteamStateCleanupFailed
-		out.Reason = "the session state could not be updated: " + err.Error()
-		out.StateWriteFailed = true
-		out.Note = "the session state could not be updated; it may still be active"
-		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
-			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
-			Action: db.RedteamActionClose, Status: "state_write_failed",
-		}); aerr != nil {
-			out.Warning = "the close audit row could not be written either: " + aerr.Error()
-		}
-		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", err)
-		return out
+	// One place for the state write, so the injected failure and the real one are
+	// reported identically.
+	var stateErr error
+	if hook := redteamEvidenceHooks.StateWrite; hook != nil {
+		stateErr = hook()
 	}
-	if err := st.handle.SetRedteamSessionState(ctx, sess.ID, state, payload); err != nil {
+	if stateErr == nil {
+		stateErr = st.handle.SetRedteamSessionState(ctx, sess.ID, state, payload)
+	}
+	if stateErr != nil {
 		// The state write failed, so nothing below can describe a settled session.
 		// Still leave an audit row and an operator-visible line behind.
 		out.State = db.RedteamStateCleanupFailed
-		out.Reason = "the session state could not be updated: " + err.Error()
+		out.Reason = "the session state could not be updated: " + stateErr.Error()
 		out.StateWriteFailed = true
 		out.Note = "the session state could not be updated; it may still be active"
 		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
@@ -208,7 +203,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		}); aerr != nil {
 			out.Warning = "the close audit row could not be written either: " + aerr.Error()
 		}
-		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", err)
+		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", stateErr)
 		return out
 	}
 	out.State, out.Cleaned, out.Reason = state, cleaned, reason
