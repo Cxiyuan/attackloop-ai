@@ -113,26 +113,32 @@ func redteamProfileOverview(tsx *ToolSet) []map[string]any {
 
 // redteamFootholdOverview lists the newest foothold fact per session.
 func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
+	if tsx == nil || tsx.ts == nil {
+		return nil
+	}
 	nodes, err := tsx.ts.FactsBySubtype(db.FactSubtypeFoothold)
 	if err != nil || len(nodes) == 0 {
 		return nil
 	}
+	handle := tsx.ts.DB()
+	if handle == nil {
+		// Without the session store nothing can be confirmed: report no foothold at all
+		// rather than trusting a fact payload.
+		return nil
+	}
+	// The read is detached from the caller's deadline: a planning round that is wrapping
+	// up must still see the sessions it is reporting on.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	seen := map[int64]bool{}
 	out := make([]map[string]any, 0, 8)
 	for _, n := range nodes {
-		// A retired fact is history: keeping it would report a closed session as active
-		// again, because the payload still carries the state it had when it was written.
+		// A retired fact is history.
 		if isInactiveChainNode(n) {
 			continue
 		}
 		var p struct {
-			SessionID  int64  `json:"session_id"`
-			Kind       string `json:"kind"`
-			State      string `json:"state"`
-			Host       string `json:"host"`
-			VerifiedAt string `json:"verified_at"`
-			ExpiresAt  string `json:"expires_at"`
-			LastUsedAt string `json:"last_used_at"`
+			SessionID int64 `json:"session_id"`
 		}
 		if err := json.Unmarshal(n.Payload, &p); err != nil || p.SessionID <= 0 {
 			continue
@@ -141,11 +147,26 @@ func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
 			continue
 		}
 		seen[p.SessionID] = true
-		out = append(out, map[string]any{
-			"id": n.ID, "session_id": p.SessionID, "kind": p.Kind, "state": p.State,
-			"host": p.Host, "verified_at": p.VerifiedAt, "expires_at": p.ExpiresAt,
-			"last_used_at": p.LastUsedAt,
-		})
+		// The session row is the source of truth for the state. A fact is only the
+		// record of a verification, so a crash between the two writes (or a closing
+		// record that could not be written) cannot make a closed session look active.
+		sess, serr := handle.GetRedteamSession(ctx, p.SessionID)
+		if serr != nil || sess == nil {
+			// A session that cannot be read is not reported: guessing would be worse than
+			// saying nothing.
+			continue
+		}
+		entry := map[string]any{
+			"id": n.ID, "session_id": sess.ID, "kind": sess.Kind, "state": sess.State,
+			"host": sess.Host, "expires_at": redteamNowRFC3339(sess.ExpiresAt),
+		}
+		if sess.VerifiedAt != nil {
+			entry["verified_at"] = redteamNowRFC3339(*sess.VerifiedAt)
+		}
+		if sess.LastUsedAt != nil {
+			entry["last_used_at"] = redteamNowRFC3339(*sess.LastUsedAt)
+		}
+		out = append(out, entry)
 		if len(out) >= 8 {
 			break
 		}
