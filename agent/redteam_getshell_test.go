@@ -1966,19 +1966,20 @@ func TestGetShellCloseReportsAClosingFootholdFailure(t *testing.T) {
 	}
 }
 
-// A settle on a session whose exploration is gone must not panic: the missing graph is a
-// failed teardown, reported as such.
-func TestRedteamSettleWithoutExplorationDoesNotPanic(t *testing.T) {
+// A settle whose capability node does not exist must fail closed: the retire matches no
+// row (the exploration id is bogus, so the node is out of reach), and that is a failed
+// teardown rather than a silent success.
+func TestRedteamSettleWithAMissingCapabilityNode(t *testing.T) {
 	store := guardTaskStore(t)
 	handle := store.DB()
 	taskID := redteamTaskID(store)
 	sess := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
-	sess.CapabilityNodeID = 4242 // a capability the missing exploration would hold
+	sess.CapabilityNodeID = 4242 // a capability node that does not exist
 	id, err := handle.CreateRedteamSession(context.Background(), sess)
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	// The session belongs to an exploration that does not exist, so the store is nil.
+	// A store for an exploration that does not exist: the retire updates no row.
 	missing := handle.Exploration(999999999)
 	settler := redteamSettler{handle: handle, store: missing, origin: "system"}
 	result := settler.settle(context.Background(), &db.RedteamSession{

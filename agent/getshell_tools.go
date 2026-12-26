@@ -190,8 +190,9 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		case redteamEvidenceHooks.RetireCapability != nil:
 			retireErr = redteamEvidenceHooks.RetireCapability()
 		case st.store == nil:
-			// The exploration is gone, so the capability cannot be retired: that is a
-			// failed teardown, not a panic.
+			// Defensive only: db.Exploration never returns nil, and a missing exploration
+			// is caught by SetNodeStateChecked below (0 rows). Kept so a future caller
+			// that passes a nil store cannot panic.
 			retireErr = errors.New("the exploration graph is unavailable, so the held capability cannot be retired")
 		default:
 			retireErr = st.store.SetNodeStateChecked(sess.CapabilityNodeID, factRetiredState)
