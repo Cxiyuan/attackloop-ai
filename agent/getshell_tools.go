@@ -190,7 +190,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		err := st.handle.AppendRedteamSessionEvidence(detached, sess.ID, out.ExchangeIDs)
 		cancel()
 		if err != nil {
-			out.Warning = strings.TrimSpace(out.Warning + "; the session evidence list could not be updated: " + err.Error())
+			out.Warning = joinNoteParts(out.Warning, "the session evidence list could not be updated: "+err.Error())
 		}
 	}
 	// The retire is decided BEFORE the state and the closing record are written, so the
@@ -879,7 +879,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 				continue
 			}
 			if err := t.ts.SetNodeStateChecked(id, factRetiredState); err != nil {
-				out.Note = strings.TrimSpace(out.Note + "; a rolled-back fact could not be retired: " + err.Error())
+				out.Note = joinNoteParts(out.Note, "a rolled-back fact could not be retired: "+err.Error())
 			}
 		}
 	}
@@ -893,7 +893,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 	}
 	switch result.State {
 	case db.RedteamStateClosed:
-		out.Note = strings.TrimSpace(out.Note + "; the session was closed again because its evidence could not be recorded")
+		out.Note = joinNoteParts(out.Note, "the session was closed again because its evidence could not be recorded")
 		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v). The session was closed again; open a new one when the record can be written", out.Kind, cause)
 	case db.RedteamStateCleanupFailed:
 		if result.StateWriteFailed {
