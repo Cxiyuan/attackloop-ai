@@ -137,6 +137,18 @@ type redteamSettler struct {
 	intent int64
 }
 
+// joinNoteParts joins the non-empty parts of a note or warning with "; ", so an empty
+// part never produces a dangling or doubled separator.
+func joinNoteParts(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "; ")
+}
+
 // settle closes the session: it removes the artifact when it can, writes the
 // state, the closing facts and the audit rows, and never reports a cleanup it
 // did not perform.
@@ -178,7 +190,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		err := st.handle.AppendRedteamSessionEvidence(detached, sess.ID, out.ExchangeIDs)
 		cancel()
 		if err != nil {
-			out.Warning = strings.TrimSpace(out.Warning + "; the session evidence list could not be updated: " + err.Error())
+			out.Warning = joinNoteParts(out.Warning, "the session evidence list could not be updated: "+err.Error())
 		}
 	}
 	// The retire is decided BEFORE the state and the closing record are written, so the
@@ -230,10 +242,16 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 		out.Reason = "the session state could not be updated: " + stateErr.Error()
 		out.StateWriteFailed = true
 		out.Note = "the session state could not be updated; it may still be active"
-		if _, aerr := st.handle.AddRedteamSessionAction(ctx, db.RedteamSessionAction{
+		// The audit row is the only trace of a close that could not be recorded, so it
+		// runs on a detached context too: a caller that already timed out must not erase
+		// the evidence that the state write did not land.
+		auditCtx, cancelAudit := redteamStateCtx()
+		_, aerr := st.handle.AddRedteamSessionAction(auditCtx, db.RedteamSessionAction{
 			SessionID: sess.ID, TaskID: sess.TaskID, IntentID: st.intent,
 			Action: db.RedteamActionClose, Status: "state_write_failed",
-		}); aerr != nil {
+		})
+		cancelAudit()
+		if aerr != nil {
 			out.Warning = "the close audit row could not be written either: " + aerr.Error()
 		}
 		slog.Error("[redteam] session state could not be updated", "session", sess.ID, "state", state, "err", stateErr)
@@ -243,10 +261,10 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	recordCtx, cancelRecord := redteamStateCtx()
 	defer cancelRecord()
 	if warning := st.writeClosingFacts(recordCtx, sess, out); warning != "" {
-		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+		out.Warning = joinNoteParts(out.Warning, warning)
 	}
 	if warning := st.writeAudit(recordCtx, sess, out, doCleanup); warning != "" {
-		out.Warning = strings.TrimSpace(out.Warning + "; " + warning)
+		out.Warning = joinNoteParts(out.Warning, warning)
 	}
 	if out.Warning != "" {
 		slog.Error("[redteam] session closed but its record is incomplete", "session", sess.ID, "warning", out.Warning)
@@ -254,7 +272,7 @@ func (st *redteamSettler) settle(ctx context.Context, sess *db.RedteamSession, d
 	if state == db.RedteamStateCleanupFailed {
 		// Append, never replace: a retire or state failure is the reason the operator
 		// has to see.
-		out.Note = strings.TrimSpace(out.Note + "; the session could not be closed cleanly: " + reason)
+		out.Note = joinNoteParts(out.Note, "the session could not be closed cleanly: "+reason)
 	}
 	return out
 }
@@ -291,15 +309,23 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 	if footholdErr != nil {
 		// A failed AddNode may have been an uncertain commit, so check whether the
 		// closing record landed anyway before writing a second one; only then retry, and
-		// only once. Finally correct the record: a live "active" foothold fact for a
-		// closed session would make redteamFootholdOverview believe it still exists.
-		if written, werr := st.footholdFactForSession(sess.ID, out.State); werr == nil && written > 0 {
+		// only once. When the check itself fails the record is uncertain: a retry could
+		// write a duplicate, so none is attempted and the operator is told. Finally
+		// correct the record: a live "active" foothold fact for a closed session would
+		// make redteamFootholdOverview believe it still exists.
+		written, checkErr := st.footholdFactForSession(sess.ID, out.State)
+		switch {
+		case checkErr != nil:
+			warnings = append(warnings, "the closing record is uncertain and was not retried: the closing foothold fact could not be written ("+footholdErr.Error()+") and its presence could not be checked ("+checkErr.Error()+")")
+		case written > 0:
 			closingID, footholdErr = written, nil
-		} else if hook := redteamEvidenceHooks.ClosingFootholdNode; hook == nil {
+		case redteamEvidenceHooks.ClosingFootholdNode == nil:
 			closingID, footholdErr = st.store.AddNode(db.KindFact, payload, 0, "confirmed", st.origin, nil)
 		}
 		if footholdErr != nil {
-			warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+			if checkErr == nil {
+				warnings = append(warnings, "the closing foothold fact could not be written: "+footholdErr.Error())
+			}
 			if retired, rerr := st.retireStaleFootholdFacts(sess.ID); rerr != nil {
 				warnings = append(warnings, "the session's stale foothold facts could not be retired: "+rerr.Error())
 			} else if retired > 0 {
@@ -853,7 +879,7 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 				continue
 			}
 			if err := t.ts.SetNodeStateChecked(id, factRetiredState); err != nil {
-				out.Note = strings.TrimSpace(out.Note + "; a rolled-back fact could not be retired: " + err.Error())
+				out.Note = joinNoteParts(out.Note, "a rolled-back fact could not be retired: "+err.Error())
 			}
 		}
 	}
@@ -863,11 +889,11 @@ func getshellRollbackUnverified(ctx context.Context, t *ToolSet, handle *db.DB,
 	out.State = result.State
 	out.EvidenceIDs = append(out.EvidenceIDs, result.ExchangeIDs...)
 	if result.Warning != "" {
-		out.Note = strings.TrimSpace(out.Note + "; " + result.Warning)
+		out.Note = joinNoteParts(out.Note, result.Warning)
 	}
 	switch result.State {
 	case db.RedteamStateClosed:
-		out.Note = strings.TrimSpace(out.Note + "; the session was closed again because its evidence could not be recorded")
+		out.Note = joinNoteParts(out.Note, "the session was closed again because its evidence could not be recorded")
 		return nil, fmt.Errorf("%s open was rolled back: the session evidence could not be recorded (%v). The session was closed again; open a new one when the record can be written", out.Kind, cause)
 	case db.RedteamStateCleanupFailed:
 		if result.StateWriteFailed {
@@ -1071,7 +1097,7 @@ func getshellRecordVerified(ctx context.Context, t *ToolSet, handle *db.DB, sess
 	}
 	intent := redteamIntent(ctx)
 	// Lineage edges are bookkeeping: a failure is reported, not fatal.
-	note := func(text string) { out.Note = strings.TrimSpace(out.Note + "; " + text) }
+	note := func(text string) { out.Note = joinNoteParts(out.Note, text) }
 	if redteamEvidenceHooks.FootholdNode != nil {
 		if err := redteamEvidenceHooks.FootholdNode(); err != nil {
 			return fmt.Errorf("the foothold fact could not be written: %w", err)
@@ -1588,7 +1614,7 @@ func runGetShellClose(ctx context.Context, t *ToolSet, in getshellCloseInput) (*
 	result := settler.settle(ctx, sess, doCleanup)
 	note := result.Note
 	if result.Warning != "" {
-		note = strings.TrimSpace(note + "; " + result.Warning)
+		note = joinNoteParts(note, result.Warning)
 	}
 	return &getshellCloseOutput{
 		SessionID: sess.ID, State: result.State, Cleaned: result.Cleaned,
