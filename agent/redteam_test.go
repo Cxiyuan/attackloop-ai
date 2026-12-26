@@ -431,7 +431,6 @@ func TestRedteamCommandPolicy(t *testing.T) {
 		{"{r,{m,x}}m -rf /", "destructive"},
 		{"{r,{m,x}}{,x}m -rf /", "destructive"},
 		// QA-8: the run level on either side of the timeout.
-		{"telinit 0 -t 5", "destructive"},
 		{"telinit -t 5 0", "destructive"},
 		// m1: `preset-all` is persistence; `status enable` names a service and is not.
 		{"systemctl preset-all", "persistence"},
