@@ -17,8 +17,8 @@
 #   PYTHON=/opt/bbot/bin/python sh scripts/release/test-bbot-wrapper.sh
 set -u
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repo=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo=$(CDPATH='' cd -- "$here/../.." && pwd)
 wrapper_src="$here/bbot-wrapper.sh"
 merge_src="$here/merge-bbot-config.py"
 image_config_src="$repo/deploy/bbot/bbot.yml"
