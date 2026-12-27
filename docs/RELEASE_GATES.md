@@ -13,8 +13,8 @@
 | 门禁 | 自动验证者 | 命令 / 位置 | 当前状态 |
 | --- | --- | --- | --- |
 | Go 模块完整性 | CI `go` job | `go mod verify`、`go mod tidy -diff` | 已接入，待绿通 |
-| npm 锁定安装 | CI `web` / `verify` job | `npm ci --ignore-scripts`；`npm ci` | 已接入，待绿通 |
-| Python `--require-hashes` | release `images` job（构建全部含 pip 的镜像；无哈希即构建失败） | `requirements-runtime.lock`、`requirements-bbot*.lock`、`Dockerfile.jepa` + `jepa_service/requirements.lock` | 已接入，待绿通 |
+| npm 锁定安装 | CI `web` / `verify` job | `npm ci --ignore-scripts`；`npm ci` | 已接入，待绿通（浏览器归档未锁，见第 7 节） |
+| Python `--require-hashes` | release `images` job（构建全部含 pip 的镜像；无哈希即构建失败） | `requirements-runtime.lock`、`requirements-bbot*.lock`、`Dockerfile.jepa` + `jepa_service/requirements.lock` | 部分接入：bbot module extras 仍动态解析，见第 7 节 |
 | 容器基础镜像 digest | CI `go` job | `go test ./sandbox -run TestDockerfile...` | 已接入，待绿通 |
 | 依赖/工具版本 pin | CI `go` job | Dockerfile pin tests（ffuf、adb、Frida、Playwright、TARGETARCH） | 已接入，待绿通 |
 | `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
@@ -46,6 +46,8 @@
       `deploy/playwright/package.json` + `package-lock.json` 走 `npm ci --ignore-scripts`，
       由 lock 的 integrity 与构建期版本断言（`node -p require(...).version` 逐个比对 Dockerfile ARG）
       验证，归入 release `images` job。
+      **未关闭**：`playwright install --with-deps chromium` 在构建期从 Playwright CDN 下载浏览器
+      归档，没有 digest 校验（也没有锁文件），见第 7 节。
 - [ ] Python：所有安装使用 `--require-hashes` 锁文件；没有无哈希的 `pip install`。
       现状：`Dockerfile.jepa` 用 `jepa_service/requirements.lock`；主 `Dockerfile` 的运行期
       pip 用仓库根目录的 `requirements-runtime.lock`（`pip install --require-hashes -r ...`，
@@ -53,11 +55,15 @@
       `requirements-frida.txt`、`requirements-bbot.lock`、`requirements-bbot-meteorjson.lock`，
       同样带哈希。校验者是镜像构建本身：缺哈希或哈希不符时 `pip install` 直接失败，
       因此归入 release `images` job（及 CI 中任何构建镜像的步骤）。
+      **未关闭**：`bbot -y --install-all-deps` 会在构建期为 bbot 的 module extras 再跑一次
+      pip/npm/Go 解析，这部分的版本与哈希不在任何锁文件内，见第 7 节。
       人工项：新增 Python 依赖必须重新生成锁文件，不许在 Dockerfile 里追加裸 `pip install`。
 - [ ] bbot：只从固定版本、带哈希的锁文件安装；禁止构建期动态解析或在线升级。
-      `Dockerfile` 用 `/opt/bbot/bin/pip install --require-hashes -r requirements-bbot.lock`
-      （加 `requirements-bbot-meteorjson.lock`），由镜像构建隐式验证；新增 bbot 依赖的
-      来源与审计结论仍为人工项。release workflow 的二进制构建不安装 bbot。
+      现状：bbot 自身的 base 安装用 `/opt/bbot/bin/pip install --require-hashes -r
+      requirements-bbot.lock`（加 `requirements-bbot-meteorjson.lock`），由镜像构建隐式验证。
+      **未关闭**：`bbot -y --install-all-deps` 仍会在构建期解析并安装 module extras
+      （pip/npm/Go 三个来源），没有锁文件也没有哈希，属于本条禁止的动态解析；修复由
+      follow-up 变更处理。release workflow 的二进制构建不安装 bbot。
 - [ ] 容器基础镜像全部按 `@sha256:` digest 固定。
       自动项：`go test ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|...'`。
 - [ ] 新增/升级依赖附来源、commit、diff、维护者与审计结论。人工项。
@@ -233,24 +239,37 @@ bash scripts/release/scan-secrets.sh
 
 ## 7. 当前已知阻断项
 
-已在本次变更中关闭（实现已入库，证据由首次 dry-run 产出）：
+实现已入库，**待 B/C follow-up 合并与 dry-run 绿通后确认**（现在不作为"已关闭"计数）：
 
-- `Dockerfile` 运行期 pip 包改为 `requirements-runtime.lock` + `--require-hashes`。
-- 全局 npm Playwright 组件改为 `deploy/playwright/package.json` + `package-lock.json` +
-  `npm ci --ignore-scripts`，并由构建期版本断言逐包校验。
-- apt 源固定到 `snapshot.debian.org/20261227T000000Z`（五个 Dockerfile 同一时间戳）。
+- 运行期 pip 基础安装改为 `requirements-runtime.lock` + `--require-hashes`（bbot module extras
+  仍是例外，见下）。
+- 镜像内 Playwright npm 组件改为 `deploy/playwright/package.json` + `package-lock.json` +
+  `npm ci --ignore-scripts`，并由构建期版本断言逐包校验（浏览器归档仍是例外，见下）。
+- apt 源固定到 `snapshot.debian.org/20261227T000000Z`（五个 Dockerfile 同一时间戳；逐包版本仍
+  未固定，见下）。
 - `traffic_capture` 与 `agent_traffic_binding` 默认值改为 `false`，必须由操作员显式开启。
 
 以下项目仍未关闭，发布前必须处理：
 
-1. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。首次
-   `release-gates` push 必须重点观察：
-   镜像双构建（尤其 jepa/torch 与 worker 的 apt 下载）、Syft 对 6 个 OCI archive 的扫描、
-   attestation 权限、artifact 体积/磁盘、`gh release create` 的 2 GiB 单文件上限。
-2. 新 CI 门禁尚未跑通：`shellcheck 0.12.0` 对既有脚本的告警、`verify.sh --full` 的时长、
-   gitleaks 允许列表在 CI 全历史扫描下的结果、artifact action v7/v8 的运行时兼容性。
-3. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
-4. 上游差异审查仍是人工门禁，未由流水线证明。
-5. apt 包版本只由快照时间戳间接固定，没有逐包 `=version` 断言。
+1. **bbot module extras**：`bbot -y --install-all-deps` 在构建期动态解析 module extras
+   （pip/npm/Go），不在任何锁文件内，也没有哈希。
+2. **Playwright 浏览器归档**：`playwright install --with-deps chromium` 从 CDN 下载浏览器，
+   没有 digest/锁文件校验。
+3. **运行期 CVE**：`requests`、`jinja2`、`urllib3`、`lxml` 等运行期 Python 包当前版本仍带
+   未修 CVE，升级由 follow-up 变更处理；升级后必须同步更新 `requirements-runtime.lock`。
+4. **apt 逐包版本**：只由快照时间戳间接固定，没有逐包 `=version` 断言。
+5. **未签名提交**：第 1 节要求发布提交已签名或带可验证来源，当前提交未签名；签名在打 tag 时
+   再做。
+6. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。除原有的镜像双
+   构建、Syft 扫描、attestation 权限、磁盘与 2 GiB 单文件上限之外，当前还有一条账号级阻断：
+   GitHub Actions artifact 存储配额已耗尽，连 KB 级 fingerprint 上传都被拒。C 的 follow-up
+   会把流水线改成不依赖 OCI tar 上传（镜像 job 内跑 Syft，只传 fingerprint JSON + SBOM JSON）；
+   配额释放/提升由操作者处理。
+7. 新 CI 门禁尚未全绿：`verify.sh --full` 曾因 shellcheck 下载 404（已修）与 biome 把 warning
+   判成失败而红；现在该步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
+   （biome 2.5.1 不支持 `--no-errors-on-warnings`），warning 仍在 `web` job 的 `biome lint`
+   里可见；需重跑确认。
+8. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
+9. 上游差异审查仍是人工门禁，未由流水线证明。
 
 本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。

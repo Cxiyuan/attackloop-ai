@@ -18,16 +18,20 @@
 - `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
 - runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
 - 运行期 Python 依赖（`requirements-runtime.lock`、`requirements-bbot*.lock`）与
-  `Dockerfile.jepa` 的 `jepa_service/requirements.lock` 均以 `--require-hashes` 安装；
-  Dockerfile 内没有无哈希的 `pip install`。
+  `Dockerfile.jepa` 的 `jepa_service/requirements.lock` 均以 `--require-hashes` 安装。
+  **仍不完整**：`bbot -y --install-all-deps` 会在构建期为 module extras 再解析一次
+  pip/npm/Go，不在锁文件内；`playwright install --with-deps chromium` 下载的浏览器归档
+  没有 digest 校验；`requests`/`jinja2`/`urllib3`/`lxml` 的运行期版本仍带未修 CVE。
+  这三项列入下方"尚未关闭"。
 - 镜像内的 Playwright 组件（`@playwright/cli`、`@playwright/mcp`、`playwright`）由
   `deploy/playwright/package.json` + `package-lock.json` 经 `npm ci --ignore-scripts` 安装，
-  并在构建期逐包断言版本。
+  并在构建期逐包断言版本（浏览器归档不在此锁内，见上）。
 - 五个 Dockerfile 的 apt 源固定到 `snapshot.debian.org/20261227T000000Z`；仓库内无 yum/dnf。
 - 发布流水线已重建为 `.github/workflows/release.yml`（SBOM、SHA256SUMS、文件级 provenance、
   二进制与镜像双构建比对、dry-run 门禁）与 `.github/workflows/ci.yml`（`go` / `web` /
   `verify` / `secrets`，全部 action 按 commit SHA 固定，`permissions: contents: read`）。
   实现已入库，**尚未跑出绿色结果**，因此门禁勾选状态见 [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md)。
+  凡是"实现已入库"的条目在 dry-run 全绿与 follow-up 合并前都不算已关闭。
 - `traffic_capture` 与 `agent_traffic_binding` **默认关闭**：缺失、非法或不可读的值一律按
   `false` 处理（`boolSettingOrFailClosed`），必须由操作员在系统设置显式开启。开启前的产品
   行为是“不录制、不自动绑定”，符合第 4 节“本地流量录制必须明确告知并由操作员开启”。
@@ -43,6 +47,10 @@
 - 上游差异审查仍是人工门禁（对照上游基线 `ee55769`），未由流水线证明。
 - 镜像发布物仅 `linux/amd64`；多架构发布需另立变更（apt 运行期阶段需要 QEMU）。
 - apt 包版本只由快照时间戳间接固定，没有逐包 `=version` 断言；快照服务变更会让双构建比对失败。
+- bbot module extras（`bbot -y --install-all-deps`）在构建期动态解析，没有锁文件与哈希。
+- Playwright 浏览器归档（`playwright install --with-deps chromium`）没有 digest 校验。
+- 运行期 Python 包 `requests`、`jinja2`、`urllib3`、`lxml` 仍带未修 CVE，升级未完成。
+- 发布提交未签名（第 1 节要求已签名或带可验证来源），签名在打 tag 时再做。
 - Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
 
 ## 0.1 红队利用能力（WAF 绕过 / GetShell）
