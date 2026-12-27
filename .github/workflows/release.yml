@@ -1,0 +1,677 @@
+# Release pipeline for ARTEX.
+#
+# Triggers:
+#   * push of a `v*` tag          -> real release (GitHub Release created)
+#   * push to `release-gates`     -> dry run (no tag, no Release, no registry)
+#   * workflow_dispatch           -> dry run unless `dry_run` is set to false
+#
+# Nothing here pushes an image to a registry and nothing creates a tag. The
+# only write operation is `gh release create` in the `release` job, which runs
+# for `v*` tag pushes when the run is not a dry run.
+#
+# The pipeline builds the 5 target zips twice (two independent jobs), builds the
+# 6 container images twice (matrix `build: 1/2`), compares the outputs, and only
+# then assembles SHA256SUMS, CycloneDX SBOMs and SLSA build provenance.
+#
+# Reproducibility notes and limits:
+#   * zips: build.sh pins mtimes to 1980-01-01 UTC, sorts the entry list and
+#     passes -X. No UPX (ARTEX_COMPRESS=0).
+#   * images: BuildKit `rewrite-timestamp=true` plus the commit-time
+#     SOURCE_DATE_EPOCH; the OCI layout is packed by scripts/release/pack_oci.py
+#     with sorted entries and fixed tar metadata. The BuildKit image itself is
+#     pinned by digest so the two matrix legs run the same builder.
+#   * build=1 uploads the OCI archive; build=2 uploads a JSON fingerprint (the
+#     tar SHA-256 plus every manifest/config/layer digest). compare-repro
+#     recomputes the archive hash from build 1 and reports the exact differing
+#     blob digests when it differs. Uploading both multi-GB archives would blow
+#     the runner artifact budget without adding evidence, but the compared value
+#     is the full OCI tar SHA-256 from build 2.
+#   * images are linux/amd64 only. Multi-arch release images would double the
+#     matrix and need QEMU for the apt runtime stages; that is a separate change.
+#   * apt/yum packages installed inside the Dockerfiles are not snapshot-pinned;
+#     a repo snapshot moving between the two builds will fail the comparison
+#     visibly rather than being ignored.
+#
+# Every action is pinned to a 40-character commit SHA with the release version
+# in a comment. Third-party binaries (syft, gitleaks, shellcheck) are pinned by
+# release and SHA-256 in scripts/release/install-*.sh.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release-gates"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify only: no GitHub Release (a tag is required to publish anyway)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  GOFLAGS: "-mod=readonly"
+  TZ: "UTC"
+
+jobs:
+  prepare:
+    name: prepare (version, dry-run, source date epoch)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+                dry_run=false
+              else
+                dry_run=true
+              fi
+              ;;
+            workflow_dispatch)
+              dry_run="${DRY_RUN_INPUT:-true}"
+              ;;
+            *)
+              echo "unsupported trigger: $GITHUB_EVENT_NAME" >&2
+              exit 1
+              ;;
+          esac
+          case "$dry_run" in
+            true|false) ;;
+            *) echo "invalid dry_run value: $dry_run" >&2; exit 1 ;;
+          esac
+          # Publishing is only possible from a v* tag; make the flag reflect
+          # that so a dispatch on a branch never claims to be a real release.
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            dry_run=true
+          fi
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-gates.${GITHUB_SHA:0:12}"
+          fi
+          case "$version" in
+            ""|*[!0-9A-Za-z._+-]*)
+              echo "invalid release version: $version" >&2
+              exit 1
+              ;;
+          esac
+
+          epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
+          case "$epoch" in
+            ""|*[!0-9]*) echo "invalid SOURCE_DATE_EPOCH: $epoch" >&2; exit 1 ;;
+          esac
+
+          {
+            echo "version=$version"
+            echo "source_date_epoch=$epoch"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release metadata"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| version | \`$version\` |"
+            echo "| revision | \`$GITHUB_SHA\` |"
+            echo "| SOURCE_DATE_EPOCH | \`$epoch\` |"
+            echo "| dry run | \`$dry_run\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  binaries:
+    name: binaries ${{ matrix.build }}/2
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [1, 2]
+    env:
+      ARTEX_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      ARTEX_REVISION: ${{ github.sha }}
+      # The release scope is explicit: the five targets the release notes and
+      # the bundling checks promise.
+      ARTEX_TARGETS: "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64"
+      ARTEX_COMPRESS: "0"
+      ARTEX_PACKAGE: "1"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # actions/setup-go v5.1.0
+        uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify module checksums
+        # go.sum is part of the release input; fail before compiling if a module
+        # in the cache does not match.
+        run: go mod verify
+
+      - name: Set up Node
+        # actions/setup-node v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          # Pinned patch release: setup-node verifies the nodejs.org SHASUMS256.
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: npm ci
+        # Explicit lockfile install; build.sh is told not to repeat it. No
+        # lifecycle scripts run.
+        working-directory: web
+        run: npm ci --ignore-scripts
+
+      - name: Build the five target archives
+        # build.sh builds the static frontend, then cross-compiles linux/darwin
+        # amd64+arm64 and windows/amd64 with -trimpath and an empty build ID.
+        # ARTEX_COMPRESS=0: no UPX, it is not reproducible.
+        env:
+          ARTEX_SKIP_NPM_CI: "1"
+        run: bash ./build.sh --release
+
+      - name: List and hash archives
+        run: |
+          set -euo pipefail
+          ls -l dist
+          (cd dist && sha256sum ./*.zip)
+
+      - name: Upload archives (build ${{ matrix.build }})
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: binaries-${{ matrix.build }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  compare-binaries:
+    name: compare binaries (two builds)
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download build 1
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binaries-1
+          path: binaries-1
+
+      - name: Download build 2
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binaries-2
+          path: binaries-2
+
+      - name: Compare every file by SHA-256
+        run: |
+          python3 scripts/release/compare_repro.py \
+            --binaries-a binaries-1 \
+            --binaries-b binaries-2 \
+            --report reproducibility-binaries.txt
+
+      - name: Show report and upload it
+        if: always()
+        run: |
+          cat reproducibility-binaries.txt || true
+
+      - name: Upload reproducibility report
+        if: always()
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reproducibility-binaries-report
+          path: reproducibility-binaries.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  images:
+    name: image ${{ matrix.image }} build ${{ matrix.build }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: main, dockerfile: Dockerfile, build: 1 }
+          - { image: main, dockerfile: Dockerfile, build: 2 }
+          - { image: worker, dockerfile: Dockerfile.worker, build: 1 }
+          - { image: worker, dockerfile: Dockerfile.worker, build: 2 }
+          - { image: runner, dockerfile: Dockerfile.runner, build: 1 }
+          - { image: runner, dockerfile: Dockerfile.runner, build: 2 }
+          - { image: jepa, dockerfile: Dockerfile.jepa, build: 1 }
+          - { image: jepa, dockerfile: Dockerfile.jepa, build: 2 }
+          - { image: mcp-rea, dockerfile: Dockerfile.mcp-rea, build: 1 }
+          - { image: mcp-rea, dockerfile: Dockerfile.mcp-rea, build: 2 }
+          - { image: egress-proxy, dockerfile: Dockerfile.egress-proxy, build: 1 }
+          - { image: egress-proxy, dockerfile: Dockerfile.egress-proxy, build: 2 }
+    env:
+      ARTEX_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+      # Syft checks for its own updates by default; the release workflow only
+      # runs syft in the sbom job, but keep the network check off everywhere.
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk
+        # The images carry toolchains and tool archives; drop preinstalled SDKs
+        # the build does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Buildx
+        # docker/setup-buildx-action v4.4.1
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          # Pin the buildx binary release downloaded by the action; the action
+          # itself is pinned by commit. The builder daemon image is pinned by
+          # digest below.
+          version: v0.39.1
+          driver: docker-container
+          # Pin the BuildKit daemon by digest. Two matrix legs on different
+          # runners must run the same builder, not whatever moby/buildkit:latest
+          # pointed to when each job started.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          cleanup: true
+
+      - name: Build OCI archive (build ${{ matrix.build }})
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+          outdir="${RUNNER_TEMP}/oci/${IMAGE}"
+          outfile="${RUNNER_TEMP}/out/${IMAGE}.oci.tar"
+          mkdir -p "${RUNNER_TEMP}/oci" "${RUNNER_TEMP}/out"
+          rm -rf "${outdir}" "${outfile}"
+          # Each job gets a fresh builder (setup-buildx cleanup), so --no-cache
+          # really starts from the digest-pinned base images. Provenance and SBOM
+          # attestations are disabled here: they add build-specific metadata and
+          # are generated separately as files.
+          docker buildx build \
+            --file "${DOCKERFILE}" \
+            --platform linux/amd64 \
+            --no-cache \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "ARTEX_VERSION=${ARTEX_BUILD_VERSION}" \
+            --build-arg "ARTEX_REVISION=${GITHUB_SHA}" \
+            --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+            --output "type=oci,dest=${outdir},tar=false,rewrite-timestamp=true" \
+            .
+          python3 scripts/release/pack_oci.py "${outdir}" "${outfile}" \
+            --source-date-epoch "${SOURCE_DATE_EPOCH}"
+          python3 scripts/release/oci_fingerprint.py "${outfile}" \
+            --output "${RUNNER_TEMP}/out/${IMAGE}.json"
+          sha256sum "${outfile}"
+          cat "${RUNNER_TEMP}/out/${IMAGE}.json"
+
+      - name: Upload OCI archive (build 1)
+        if: matrix.build == 1
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-${{ matrix.image }}-1
+          path: ${{ runner.temp }}/out/${{ matrix.image }}.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload fingerprint (build 2)
+        if: matrix.build == 2
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-${{ matrix.image }}-2-fingerprint
+          path: ${{ runner.temp }}/out/${{ matrix.image }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  compare-images:
+    name: compare images (two builds)
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download build 1 OCI archives
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*-1
+          path: images-1
+          merge-multiple: true
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Download build 2 fingerprints
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*-2-fingerprint
+          path: fingerprints-2
+          merge-multiple: true
+
+      - name: Compare OCI tar SHA-256 and layer digests
+        run: |
+          python3 scripts/release/compare_repro.py \
+            --images-a images-1 \
+            --fingerprints-b fingerprints-2 \
+            --report reproducibility-images.txt
+
+      - name: Show report
+        if: always()
+        run: |
+          cat reproducibility-images.txt || true
+
+      - name: Upload reproducibility report
+        if: always()
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reproducibility-images-report
+          path: reproducibility-images.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  sbom:
+    name: SBOM (source tree + six images)
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install pinned syft
+        # Fixed release and SHA-256; see the script header.
+        run: bash scripts/release/install-syft.sh
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Download build 1 OCI archives
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*-1
+          # Outside the source tree: the source SBOM scan below must not walk
+          # multi-GB OCI archives.
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Generate CycloneDX JSON
+        # The source-tree SBOM covers Go modules, npm (package-lock.json) and
+        # the Python lock files; each OCI archive scan covers its OS/base image
+        # and bundled language packages.
+        run: |
+          set -euo pipefail
+          sbomdir="${RUNNER_TEMP}/sbom"
+          mkdir -p "$sbomdir"
+          syft dir:. --exclude './.git/**' --exclude './web/node_modules/**' \
+            -o "cyclonedx-json=${sbomdir}/source.cyclonedx.json"
+          for tar in "${RUNNER_TEMP}/images"/*.oci.tar; do
+            [ -f "$tar" ] || { echo "no image archives downloaded" >&2; exit 1; }
+            name="$(basename "$tar" .oci.tar)"
+            syft "oci-archive:${tar}" -o "cyclonedx-json=${sbomdir}/${name}.cyclonedx.json"
+          done
+          count=0
+          for file in "$sbomdir"/*.cyclonedx.json; do
+            [ -f "$file" ] || continue
+            python3 - "$file" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              document = json.load(handle)
+          if document.get("bomFormat") != "CycloneDX":
+              raise SystemExit(f"{sys.argv[1]}: not CycloneDX")
+          if not document.get("components"):
+              raise SystemExit(f"{sys.argv[1]}: no components")
+          PY
+            count=$((count + 1))
+          done
+          if [ "$count" -ne 7 ]; then
+            echo "expected 7 SBOMs (source + 6 images), got $count" >&2
+            exit 1
+          fi
+          ls -l "$sbomdir"
+
+      - name: Upload SBOMs
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sboms
+          path: ${{ runner.temp }}/sbom/*.cyclonedx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: checksums, SBOM bundle and provenance
+    needs:
+      - prepare
+      - binaries
+      - compare-binaries
+      - images
+      - compare-images
+      - sbom
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Download binaries
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binaries-1
+          path: release-binaries
+
+      - name: Download OCI archives
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*-1
+          path: release-images
+          merge-multiple: true
+
+      - name: Download SBOMs
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sboms
+          path: release-sbom
+
+      - name: Assemble the flat release directory
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp release-binaries/*.zip release/
+          cp release-images/*.oci.tar release/
+          cp release-sbom/*.cyclonedx.json release/
+          zips="$(find release -maxdepth 1 -name '*.zip' | wc -l)"
+          tars="$(find release -maxdepth 1 -name '*.oci.tar' | wc -l)"
+          sboms="$(find release -maxdepth 1 -name '*.cyclonedx.json' | wc -l)"
+          echo "zips=$zips oci=$tars sboms=$sboms"
+          [ "$zips" -eq 5 ] || { echo "expected 5 zips" >&2; exit 1; }
+          [ "$tars" -eq 6 ] || { echo "expected 6 OCI archives" >&2; exit 1; }
+          [ "$sboms" -eq 7 ] || { echo "expected 7 SBOMs (source + 6 images)" >&2; exit 1; }
+          ls -l release
+
+      - name: Write and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          bash scripts/release/write-checksums.sh release
+          (cd release && sha256sum -c SHA256SUMS)
+          cat release/SHA256SUMS
+
+      - name: Attest build provenance
+        # actions/attest-build-provenance v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          # File-level subjects. The action records a Sigstore bundle backed by
+          # the workflow's OIDC identity; nothing is uploaded to a registry.
+          # Dry runs also attest: it is a per-run record, not a release, and it
+          # is the only way to validate the permissions before a real tag.
+          subject-path: |
+            release/*.zip
+            release/*.oci.tar
+            release/*.cyclonedx.json
+            release/SHA256SUMS
+
+      - name: Upload the release bundle
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-bundle
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: publish GitHub Release (v* tags only)
+    # Only a real tag push (or a manual dispatch on a tag with dry_run=false)
+    # may publish. release-gates pushes are always dry runs.
+    if: needs.prepare.outputs.dry_run == 'false' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - prepare
+      - attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      # The only job with write access; scoped to this tag-only job.
+      contents: write
+    steps:
+      - name: Checkout
+        # Full history and tags so the notes can find the previous release tag.
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Free runner disk
+        # The bundle carries six OCI archives; drop preinstalled SDKs.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Download the verified release bundle
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-bundle
+          path: release
+
+      - name: Re-verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c SHA256SUMS)
+
+      - name: Render release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/render_release_notes.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --revision "$REVISION" \
+            --template docs/release-notes-template.md \
+            --output release-notes.md
+          cat release-notes.md
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "ARTEX $VERSION" \
+            --notes-file release-notes.md \
+            release/*

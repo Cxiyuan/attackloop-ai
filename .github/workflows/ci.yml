@@ -68,6 +68,30 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: go mod verify
+        # The module graph is part of the build input: go.sum must verify and
+        # `go mod tidy -diff` must be empty. GOFLAGS=-mod=readonly is set at the
+        # workflow level, so a missing requirement fails instead of being
+        # downloaded and written.
+        run: |
+          go mod verify
+          go mod tidy -diff
+
+      - name: Dockerfile and dependency pin tests
+        # Base images by digest, ffuf/Android platform-tools/Frida checksums,
+        # Playwright package pins, TARGETARCH fail-closed checks and the
+        # build-stage COPY surface. No Docker daemon is needed: the tests read
+        # the Dockerfiles and module imports.
+        run: |
+          go test -count=1 ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|TestWorkerDockerfilePinsFfufMatchingMainDockerfile|TestWorkerImageShipsSkillsAtPanelPath|TestAndroidPlatformToolsPinnedInWorkerAndReaImages|TestFridaPinnedInWorkerAndReaImages|TestSandboxImagesFailClosedOnArchitectureMismatch|TestSandboxDockerfilesCopyEveryModulePackageTheyBuild'
+          go test -count=1 ./server -run 'TestDockerfilePlaywrightPinsBundleFixedChromium|TestSkillPlaywrightInstallsMatchDockerfilePins'
+
+      - name: egress-guard entrypoint regression
+        # EGRESS_MODE unset must abort and an empty scope must not fall back to
+        # monitor. Runs against shimmed iptables/ipset/dnsmasq, never the host
+        # firewall.
+        run: bash egress-guard/test_entrypoint_shim.sh
+
       - name: Test secret
         # Generated for this run only. ::add-mask:: keeps it out of the log; a value in
         # the workflow file would be a hardcoded credential even for a test key.
@@ -120,7 +144,8 @@ jobs:
         # actions/setup-node v4.1.0
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
         with:
-          node-version: "22"
+          # Pinned patch release: setup-node verifies the nodejs.org SHASUMS256.
+          node-version: "22.24.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -141,3 +166,83 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  verify:
+    name: verify.sh --full (shell, race, web static build)
+    runs-on: ubuntu-24.04
+    # This job is intentionally the heavy full-local-check mirror. Image builds
+    # stay out of PR CI; the release workflow exercises them.
+    timeout-minutes: 75
+    env:
+      # No PostgreSQL service here: the go job above runs the DB suites against
+      # a real server. An empty DSN makes the database tests skip cleanly.
+      ARTEX_PG_DSN: ""
+      # verify.sh runs a plain `npm ci`; do not install git hooks in CI.
+      HUSKY: "0"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # actions/setup-go v5.1.0
+        uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        # actions/setup-node v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          # Pinned patch release: setup-node verifies the nodejs.org SHASUMS256.
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test secret
+        # Same per-run key as the go job; never a literal in the workflow.
+        run: |
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          echo "ARTEX_SECRET_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Install pinned shellcheck
+        # Fixed release and SHA-256; see the header of the script for source
+        # and audit notes. No apt/npx download.
+        run: bash scripts/release/install-shellcheck.sh
+
+      - name: shellcheck the release scripts
+        # verify.sh only lists its historical set of scripts; keep the new
+        # release tooling under the same gate.
+        run: shellcheck -S warning scripts/release/*.sh
+
+      - name: verify.sh --full
+        # gofmt, go mod tidy -diff/verify, build, vet, tests, race tests,
+        # biome ci, tsc, every web test:* suite, static build, shellcheck,
+        # python/shell regression scripts. Requires the pinned shellcheck above.
+        run: bash scripts/verify.sh --full
+
+  secrets:
+    name: secret scan (gitleaks, tree and history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        # Full history for the git scan; actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install pinned gitleaks
+        # Fixed release and SHA-256; see the script header.
+        run: bash scripts/release/install-gitleaks.sh
+
+      - name: Scan working tree and history
+        # The allowlist in scripts/release/gitleaks.toml covers only reviewed
+        # synthetic test fixtures and three reviewed false positives. A new
+        # finding fails the job.
+        run: bash scripts/release/scan-secrets.sh

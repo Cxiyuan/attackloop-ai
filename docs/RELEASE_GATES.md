@@ -2,6 +2,31 @@
 
 > 本清单是 [SECURITY_BASELINE.md](../SECURITY_BASELINE.md) 第 5 条的执行版本。
 > 任一项失败或无法证明，发布即被阻断；不得以"先发布、后补证明"方式绕过。
+>
+> **状态约定（2026-12-27）**：发布流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）
+> 与新增 CI 门禁已经写进仓库，但尚未在 GitHub Actions 上跑出绿色结果。凡是
+> "自动验证"的条目仍保持未勾选；只有对应的 workflow 实际通过后，发布负责人才
+> 可以勾选。勾选表示"证据已产生并审阅"，不表示"代码已经存在"。
+
+## 0. 门禁与自动化映射
+
+| 门禁 | 自动验证者 | 命令 / 位置 | 当前状态 |
+| --- | --- | --- | --- |
+| Go 模块完整性 | CI `go` job | `go mod verify`、`go mod tidy -diff` | 已接入，待绿通 |
+| npm 锁定安装 | CI `web` / `verify` job | `npm ci --ignore-scripts`；`npm ci` | 已接入，待绿通 |
+| Python `--require-hashes` | release `images` job（构建 jepa 镜像） | `Dockerfile.jepa` + `jepa_service/requirements.lock` | 主镜像运行期 pip 仍未关闭，见第 7 节 |
+| 容器基础镜像 digest | CI `go` job | `go test ./sandbox -run TestDockerfile...` | 已接入，待绿通 |
+| 依赖/工具版本 pin | CI `go` job | Dockerfile pin tests（ffuf、adb、Frida、Playwright、TARGETARCH） | 已接入，待绿通 |
+| `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
+| egress 回归 | CI `go` job | `bash egress-guard/test_entrypoint_shim.sh` | 已接入，待绿通 |
+| 秘密扫描 | CI `secrets` job | `scripts/release/scan-secrets.sh` + `scripts/release/gitleaks.toml` | 已接入，待绿通 |
+| 二进制双构建 | release `binaries` + `compare-binaries` | 5 个 target zip 逐文件 SHA-256 | 已接入，待绿通 |
+| 镜像双构建 | release `images` + `compare-images` | OCI tar SHA-256 + manifest/config/layer digest | 已接入，待绿通 |
+| SBOM | release `sbom` job | Syft 1.58.0，源码 + 6 个 OCI archive → CycloneDX JSON | 已接入，待绿通 |
+| `SHA256SUMS` | release `attest` job | `scripts/release/write-checksums.sh` + `sha256sum -c` | 已接入，待绿通 |
+| provenance / attestation | release `attest` job | `actions/attest-build-provenance`（文件级 subject） | 已接入，待绿通 |
+| 发布说明 | release `release` job（仅 tag） | `scripts/release/render_release_notes.py` + `docs/release-notes-template.md` | 已接入，待绿通 |
+| 上游差异审查 | 人工 | 对照上游基线 `ee55769` 审阅 diff | 未自动化 |
 
 ## 1. 发布前置条件
 
@@ -13,31 +38,59 @@
 ## 2. 依赖锁定与完整性
 
 - [ ] Go：`go mod verify` 通过；`go.sum` 完整；构建不执行 `go get`。
+      自动项：CI `go` job 的 `go mod verify` + `go mod tidy -diff`（`GOFLAGS=-mod=readonly`）。
 - [ ] npm：存在 `web/package-lock.json`；构建只用 `npm ci`；不执行 `npm install` 或运行时 `npx` 拉取。
+      自动项：CI 的 `npm ci --ignore-scripts`；release `binaries` job 显式 `npm ci` 后以
+      `ARTEX_SKIP_NPM_CI=1` 调 `build.sh`。
 - [ ] Python：所有安装使用 `--require-hashes` 锁文件；没有无哈希的 `pip install`。
+      **未关闭**：`Dockerfile.jepa` 使用 `jepa_service/requirements.lock --require-hashes`；
+      主 `Dockerfile` 的运行期 pip 仍只固定版本。见第 7 节第 1 项。
 - [ ] bbot：只从固定版本、带哈希的锁文件安装；禁止构建期动态解析或在线升级。
+      仍为人工审查项；release workflow 不安装 bbot。
 - [ ] 容器基础镜像全部按 `@sha256:` digest 固定。
-- [ ] 新增/升级依赖附来源、commit、diff、维护者与审计结论。
+      自动项：`go test ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|...'`。
+- [ ] 新增/升级依赖附来源、commit、diff、维护者与审计结论。人工项。
 - [ ] 构建在断网环境或白名单内部镜像中成功完成；联网步骤逐项记录原因。
+      **未关闭**：release workflow 需要 GitHub/registry/包仓库网络；本文件记录联网步骤，
+      但没有网络级强制。
 
 ## 3. 安全行为验证
 
 - [ ] `bash scripts/verify.sh --full` 通过（需要 Go、Node、shellcheck 等工具）。
+      自动项：CI `verify` job；shellcheck 由 `scripts/release/install-shellcheck.sh` 固定安装。
 - [ ] `bash egress-guard/test_entrypoint_shim.sh` 通过，验证 `EGRESS_MODE` 未设置即失败、空 scope 不回退 `monitor`。
+      自动项：CI `go` job。
 - [ ] 认证异常 fail-closed；空 `ARTEX_RUNNER_TOKEN` 无法启动 runner。
+      由 Go 测试覆盖，但仍需在发布候选上人工确认部署配置。
 - [ ] 面板默认绑定 loopback；Docker socket 只暴露给 runner 所需的最小范围。
+      人工/部署审查项；compose 与文档审查。
 - [ ] 更新检查、OTEL、上下文统计、流量录制均为显式开启；内容采集默认 `NO_CONTENT`。
+      人工审查 + 相关测试；`traffic_capture` 仍见第 7 节第 4 项。
 - [ ] 构建路径中存在 `NEXT_TELEMETRY_DISABLED=1`。
+      release 与 CI 的 workflow 级 env 均设置；Dockerfile 构建阶段也设置。
 - [ ] 全仓库审查没有 `curl | sh`、硬编码凭据、隐藏 API 或绕过审批的路径。
+      秘密扫描只覆盖凭据；`curl | sh`/隐藏 API 仍需人工审查。
 - [ ] 秘密扫描（gitleaks、trufflehog 或同等工具）无未批准命中。
+      自动项：CI `secrets` job，gitleaks 8.30.1（版本与 SHA-256 见第 6 节）。
+      `scripts/release/gitleaks.toml` 只放行已审阅的测试夹具与 3 处已审阅例外（2 个误报 + 1 个已从 ci.yml 移除的测试密钥）；
+      新命中必须逐条审阅。
 
 ## 4. 发布物与证明
 
 - [ ] 生成 SBOM（CycloneDX 或同等格式），覆盖 Go、npm、Python 与容器基础镜像，并随发布物归档。
+      自动项：release `sbom` job 生成 `source.cyclonedx.json` 与 6 个镜像 SBOM；
+      它们会进入 `SHA256SUMS`、attestation 与 release bundle。尚未实际运行。
 - [ ] 生成 `SHA256SUMS`，并在发布后重新校验通过。
+      自动项：release `attest` job 生成并立即 `sha256sum -c`；`release` job 在发布前再次校验。
 - [ ] 生成构建 provenance 或对发布物签名（Sigstore/cosign、minisign 等），提供验证命令。
+      自动项：`actions/attest-build-provenance` v4.2.2 对 zip、OCI tar、SBOM 与
+      `SHA256SUMS` 做文件级 attestation；验证命令见第 6 节。不推 registry。
 - [ ] 两套干净环境使用相同输入各构建一次，产物哈希一致；差异已记录原因并经操作者批准。
+      自动项：release `binaries`（两个独立 job）与 `images`（matrix `build: 1/2`）；
+      限制见第 6.4 节。尚未实际运行。
 - [ ] 发布说明写明版本、上游基线 commit、差异摘要、依赖变更与已知风险。
+      自动项：tag 事件的 `release` job 用 `render_release_notes.py` 渲染；
+      模板为 `docs/release-notes-template.md`。上游基线固定为 `ee55769`。
 
 ## 5. 发布决策
 
@@ -45,13 +98,135 @@
 - [ ] 发布负责人明确确认"无未关闭的安全阻断项"。
 - [ ] 任何例外都有操作者书面批准、范围与到期时间。
 
-## 当前已知阻断项
+## 6. 发布流水线与验证命令
 
-以下项目在导入快照中仍未关闭，发布前必须处理：
+### 6.1 触发方式
+
+| 事件 | dry-run | 说明 |
+| --- | --- | --- |
+| push `v*` tag | 否 | 构建、校验、生成 SBOM/attestation，并创建 GitHub Release |
+| push `release-gates` 分支 | 是 | 完整构建与校验，不创建 Release、不打 tag、不推镜像 |
+| `workflow_dispatch` | 默认是 | 输入 `dry_run`（boolean，默认 `true`）；只有 `dry_run=false` 且 ref 是 `v*` tag 才发布 |
+
+流水线本身**不创建 tag、不推容器镜像到任何 registry**。唯一的发布写操作是 tag 事件的
+`gh release create`。所有 action 按 40 字符 commit SHA 固定。dry-run 仍会生成该次运行的
+provenance attestation 记录（用于在真实 tag 之前验证 `id-token`/`attestations` 权限），
+但不会创建 Release、tag 或镜像。
+
+### 6.2 Job 图
+
+```
+prepare ─┬─> binaries (build 1, build 2) ──> compare-binaries ──┐
+         ├─> images (6 Dockerfile × build 1/2) ─> compare-images ┤
+         │                                    └> sbom ─────────┤
+         └──────────────────────────────────────────────────────┴─> attest ─> release (仅 v* tag 且非 dry-run)
+```
+
+- `binaries`：checkout → setup-go（`go-version-file`）→ setup-node 22.24.0 → `npm ci --ignore-scripts` →
+  `ARTEX_BUILD_VERSION=<version> ARTEX_REVISION=<sha> ARTEX_COMPRESS=0 ARTEX_PACKAGE=1 bash ./build.sh --release`。
+- `compare-binaries`：下载两个 artifact，逐文件比较 SHA-256；zip 与 `SHA256SUMS` 都在比较范围内。
+- `images`：`docker/setup-buildx-action`（docker-container driver，BuildKit 镜像按 digest 固定）+
+  `docker buildx build --no-cache --provenance=false --sbom=false --output type=oci,dest=...,tar=false,rewrite-timestamp=true`
+  （`SOURCE_DATE_EPOCH` 取 git commit 时间；`tar=false` 输出 layout 目录，再由脚本做确定性打包）。build 1 上传 OCI tar；build 2 上传
+  含 tar SHA-256 与全部 manifest/config/layer digest 的 JSON 指纹。
+- `compare-images`：用 build 1 的 OCI tar 重算 SHA-256，与 build 2 指纹比较；不一致时报告具体
+  缺失/新增的 blob 与 layer digest。
+- `sbom`：固定 Syft 扫描源码树与 6 个 OCI archive，输出 CycloneDX JSON（共 7 份）。
+- `attest`：汇总平铺 release 目录 → 生成并复核 `SHA256SUMS` → 文件级 provenance attestation →
+  上传 release bundle。
+- `release`：仅 `v*` tag 且 `dry_run=false`；下载 bundle、再次校验 `sha256sum -c`、渲染说明、
+  `gh release create --verify-tag` 上传全部产物。
+
+### 6.3 Action 与第三方工具 pin
+
+Action（40 字符 commit SHA）：
+
+| Action | 版本 | Commit SHA | 来源 |
+| --- | --- | --- | --- |
+| `actions/checkout` | v4.2.2 | `11bd71901bbe5b1630ceea73d27597364c9af683` | github.com/actions/checkout |
+| `actions/setup-go` | v5.1.0 | `41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed` | github.com/actions/setup-go |
+| `actions/setup-node` | v4.1.0 | `39370e3970a6d050c480ffad4ff0ed4d3fdee5af` | github.com/actions/setup-node（Node 固定 22.24.0，setup-node 校验 nodejs.org SHASUMS256） |
+| `actions/upload-artifact` | v7.0.2 | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | github.com/actions/upload-artifact |
+| `actions/download-artifact` | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` | github.com/actions/download-artifact |
+| `docker/setup-buildx-action` | v4.4.1 | `f87e5991a6d7451dcb8d9637bfbc97413f497069` | github.com/docker/setup-buildx-action（buildx 固定 v0.39.1） |
+| `actions/attest-build-provenance` | v4.2.2 | `4d101475d8b20a2381f78447822ac1eab6504dd8` | github.com/actions/attest-build-provenance |
+
+Go 工具链由 `go.mod` 的 `go 1.26.11` 固定（`go-version-file`）；镜像内的 Go 构建阶段使用
+`golang:1.26.12-bookworm@sha256:...`（Dockerfile 已按 digest 固定，由 Dockerfile pin test 检查）。
+
+第三方二进制（`scripts/release/install-*.sh` 内固定版本、SHA-256，下载后先校验再解压）：
+
+| 工具 | 版本 | 资产 | SHA-256 | 审计结论 |
+| --- | --- | --- | --- | --- |
+| Syft | v1.58.0 | `syft_1.58.0_linux_amd64.tar.gz` | `8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8` | 官方 anchore/syft release；与 release 的 `checksums.txt` 及 GitHub asset digest 一致；离线扫描，关闭应用更新检查 |
+| gitleaks | v8.30.1 | `gitleaks_8.30.1_linux_x64.tar.gz` | `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb` | 官方 gitleaks release；与 release 的 `checksums.txt` 及 GitHub asset digest 一致；离线扫描 |
+| ShellCheck | v0.12.0 | `shellcheck-v0.12.0.linux.x86_64.tar.xz` | `28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754` | 官方 koalaman/shellcheck release；上游未发布 checksums 文件，SHA-256 为 GitHub asset digest 并经下载复算；静态二进制 |
+
+构建器镜像：`moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c`
+（Docker Hub 官方 `moby/buildkit`，按 digest 固定，两个 matrix leg 使用同一个 builder）。
+
+`install-*.sh` 只使用 `curl -o` 下载文件、`sha256sum -c` 校验、`tar` 解压；没有
+`curl | sh`，也不执行上游安装脚本。
+
+### 6.4 可复现构建措施与限制
+
+已做：
+
+- 二进制：`-trimpath`、`-buildid=`、`CGO_ENABLED=0`、固定 `ARTEX_BUILD_VERSION` 与
+  `ARTEX_REVISION`；`build.sh` 打包前把包内所有文件 mtime 固定为 1980-01-01 00:00 UTC
+  （`TZ=UTC`），按 C locale 排序文件列表并用 `zip -X -9 -@`；不使用 UPX。
+- Next.js：`web/next.config.mjs` 的 `generateBuildId` 不再使用随机值；有
+  `ARTEX_BUILD_VERSION` 时由版本 + revision 派生，否则使用稳定值。
+- 容器：BuildKit `rewrite-timestamp=true` + commit 时间 `SOURCE_DATE_EPOCH`；OCI layout
+  由 `scripts/release/pack_oci.py` 重新打包（排序、固定 mtime/uid/gid/权限、ustar）；
+  Builder 镜像按 digest 固定；每个 matrix leg 使用全新 builder + `--no-cache`。
+- 双构建比较：二进制逐文件 SHA-256；镜像比较 OCI tar SHA-256，并在失败时列出具体
+  blob/layer digest。
+
+限制（未关闭）：
+
+- 容器镜像只构建 `linux/amd64`。多架构会扩大 matrix，并且 apt 运行期阶段需要 QEMU，另立变更。
+- Dockerfile 内的 apt 软件包没有版本/snapshot 固定；如果两次构建之间 Debian 仓库快照变化，
+  比较会失败并阻止发布，但无法自动消除该来源。
+- 主镜像内的 npm/Next 构建与二进制包的 Next 构建使用不同的 build ID 来源（镜像阶段拿不到
+  `ARTEX_BUILD_VERSION`），只影响镜像与二进制之间的字节一致性，不影响各自的双构建比较。
+- 镜像 build 2 只上传指纹而不是整包 OCI tar；比较值仍是 build 2 计算出的完整 tar SHA-256，
+  失败诊断依赖指纹中的 blob/layer digest。这是为了控制 artifact 体积。
+- GitHub Release 单文件上限为 2 GiB；如果某个 OCI tar 超过该值，`gh release create` 会失败
+  （不会静默跳过）。首次 release-gates 运行后要确认各镜像 tar 大小。
+- `verify.sh --full` 与镜像矩阵均为重任务；PR 只跑 `verify`/`go`/`web`/`secrets`，镜像只在
+  release workflow（含 `release-gates` push）跑。
+
+### 6.5 验证命令
+
+```bash
+# 发布物完整性（release bundle 目录内）
+sha256sum -c SHA256SUMS
+
+# 文件级 provenance（对每个 zip / OCI tar / SBOM / SHA256SUMS 各执行一次）
+gh attestation verify <artifact> --repo Cxiyuan/attackloop-ai
+
+# 列出本仓库的 attestation
+gh attestation list --repo Cxiyuan/attackloop-ai
+
+# 手动复跑秘密扫描（需要 gitleaks 在 PATH，CI 用固定版本安装）
+bash scripts/release/scan-secrets.sh
+```
+
+## 7. 当前已知阻断项
+
+以下项目在本次重建后仍未关闭，发布前必须处理：
 
 1. `Dockerfile` 运行期 pip 包缺少 `--require-hashes` 锁文件。
-2. 全局 npm Playwright 组件缺少完整性哈希/锁文件。
+2. 全局 npm Playwright 组件缺少完整性哈希/锁文件（版本 pin 已有测试，但无完整性哈希）。
 3. apt 软件包未按版本固定。
 4. `traffic_capture` 默认仍为 `true`，尚未改为显式开启。
-5. 发布流水线（SBOM、SHA256、provenance/签名、可复现构建、上游差异审查）尚未重建。
-6. 本门禁尚未接入 CI。
+5. 新发布流水线尚未在 GitHub Actions 上跑通。首次 `release-gates` push 必须重点观察：
+   镜像双构建（尤其 jepa/torch 与 worker 的 apt 下载）、Syft 对 6 个 OCI archive 的扫描、
+   attestation 权限、artifact 体积/磁盘、`gh release create` 的 2 GiB 单文件上限。
+6. 新 CI 门禁尚未跑通：`shellcheck 0.12.0` 对既有脚本的告警、`verify.sh --full` 的时长、
+   gitleaks 允许列表在 CI 全历史扫描下的结果、artifact action v7/v8 的运行时兼容性。
+7. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
+8. 上游差异审查仍是人工门禁，未由流水线证明。
+
+本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。
