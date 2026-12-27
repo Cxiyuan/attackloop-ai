@@ -137,10 +137,10 @@ provenance attestation 记录（用于在真实 tag 之前验证 `id-token`/`att
 ### 6.2 Job 图
 
 ```
-prepare ─┬─> binaries (build 1, build 2) ──> compare-binaries ──┐
-         ├─> images (6 Dockerfile × build 1/2) ─> compare-images ┤
-         │                                    └> sbom ─────────┤
-         └──────────────────────────────────────────────────────┴─> attest ─> release (仅 v* tag 且非 dry-run)
+prepare ─┬─> binaries (build 1, build 2) ──> compare-binaries ─────────────┐
+         └─> images (6 Dockerfile × build 1/2) ─┬─> compare-images ────────┤
+                                                └─> sbom (源码 + 6 份 SBOM) ─┤
+                                                                             └─> attest ─> release (仅 v* tag 且非 dry-run)
 ```
 
 - `binaries`：checkout → setup-go（`go-version-file`）→ setup-node 22.24.0 → `npm ci --ignore-scripts` →
@@ -148,11 +148,15 @@ prepare ─┬─> binaries (build 1, build 2) ──> compare-binaries ──�
 - `compare-binaries`：下载两个 artifact，逐文件比较 SHA-256；zip 与 `SHA256SUMS` 都在比较范围内。
 - `images`：`docker/setup-buildx-action`（docker-container driver，BuildKit 镜像按 digest 固定）+
   `docker buildx build --no-cache --provenance=false --sbom=false --output type=oci,dest=...,tar=false,rewrite-timestamp=true`
-  （`SOURCE_DATE_EPOCH` 取 git commit 时间；`tar=false` 输出 layout 目录，再由脚本做确定性打包）。build 1 上传 OCI tar；build 2 上传
-  含 tar SHA-256 与全部 manifest/config/layer digest 的 JSON 指纹。
-- `compare-images`：用 build 1 的 OCI tar 重算 SHA-256，与 build 2 指纹比较；不一致时报告具体
-  缺失/新增的 blob 与 layer digest。
-- `sbom`：固定 Syft 扫描源码树与 6 个 OCI archive，输出 CycloneDX JSON（共 7 份）。
+  （`SOURCE_DATE_EPOCH` 取 git commit 时间；`tar=false` 输出 layout 目录，再由脚本做确定性打包）。
+  **OCI tar 不离开镜像 job**：build 1 上传 `<image>.fingerprint.json`（tar SHA-256 与全部
+  index/manifest/config/layer/blob digest）加该镜像的 CycloneDX SBOM；build 2 只上传自己的
+  fingerprint。Syft 只在 build 1 的 leg 里跑（6 次而不是 12 次）。
+- `compare-images`：比较两份 fingerprint（tar SHA-256 与逐层 digest），不一致时报告具体
+  镜像、层与 blob digest。首次 dry-run 的上传方案是 6 个 OCI tar（main 约 1.9 GiB、六个合计
+  约 2.8 GiB），撞上 GitHub artifact 存储上限，因此改为只传指纹与 SBOM。
+- `sbom`：固定 Syft 只扫源码树，再下载 6 份镜像 SBOM 与 6 份 fingerprint 做数量与存在性校验
+  （发现任何 `.oci.tar` 直接失败），共 7 份 CycloneDX JSON。
 - `attest`：汇总平铺 release 目录 → 生成并复核 `SHA256SUMS` → 文件级 provenance attestation →
   上传 release bundle。
 - `release`：仅 `v*` tag 且 `dry_run=false`；下载 bundle、再次校验 `sha256sum -c`、渲染说明、
@@ -214,10 +218,11 @@ Go 工具链由 `go.mod` 的 `go 1.26.11` 固定（`go-version-file`）；镜像
   apt 包版本由快照内容决定，仓库内没有逐包版本断言。
 - 主镜像内的 npm/Next 构建与二进制包的 Next 构建使用不同的 build ID 来源（镜像阶段拿不到
   `ARTEX_BUILD_VERSION`），只影响镜像与二进制之间的字节一致性，不影响各自的双构建比较。
-- 镜像 build 2 只上传指纹而不是整包 OCI tar；比较值仍是 build 2 计算出的完整 tar SHA-256，
-  失败诊断依赖指纹中的 blob/layer digest。这是为了控制 artifact 体积。
-- GitHub Release 单文件上限为 2 GiB；如果某个 OCI tar 超过该值，`gh release create` 会失败
-  （不会静默跳过）。首次 release-gates 运行后要确认各镜像 tar 大小。
+- 镜像证明以 fingerprint + SBOM 形式上传，OCI tar 既不是 artifact 也不是 release asset，
+  因此比较与校验依赖 job 自己算出的指纹（compare 阶段无法用上传的字节重新算 build 1 的 tar
+  哈希），失败诊断依赖指纹中的 blob/layer digest。
+- 发布物体积：单次上传约 250–300 MiB、最大单件约 121 MiB；GitHub Release 单文件上限 2 GiB
+  已不再构成风险（仍会在 `gh release create` 失败时显式报错，不会静默跳过）。
 - `verify.sh --full` 与镜像矩阵均为重任务；PR 只跑 `verify`/`go`/`web`/`secrets`，镜像只在
   release workflow（含 `release-gates` push）跑。
 
@@ -227,7 +232,7 @@ Go 工具链由 `go.mod` 的 `go 1.26.11` 固定（`go-version-file`）；镜像
 # 发布物完整性（release bundle 目录内）
 sha256sum -c SHA256SUMS
 
-# 文件级 provenance（对每个 zip / OCI tar / SBOM / SHA256SUMS 各执行一次）
+# 文件级 provenance（对每个 zip / fingerprint / SBOM / SHA256SUMS 各执行一次）
 gh attestation verify <artifact> --repo Cxiyuan/attackloop-ai
 
 # 列出本仓库的 attestation
@@ -258,18 +263,22 @@ bash scripts/release/scan-secrets.sh
 3. **运行期 CVE**：`requests`、`jinja2`、`urllib3`、`lxml` 等运行期 Python 包当前版本仍带
    未修 CVE，升级由 follow-up 变更处理；升级后必须同步更新 `requirements-runtime.lock`。
 4. **apt 逐包版本**：只由快照时间戳间接固定，没有逐包 `=version` 断言。
-5. **未签名提交**：第 1 节要求发布提交已签名或带可验证来源，当前提交未签名；签名在打 tag 时
+5. **镜像双构建不一致**：首次 dry-run 记录的两份 fingerprint 在 6 个镜像上全部不一致
+   （内容差异，不只是元数据；main 7 层、worker 3 层、runner/egress-proxy 各 1 层、jepa 1 层、
+   mcp-rea 3 层）。清理工作（apt/dpkg 日志、pip `--no-compile`/pycache、npm 日志、useradd
+   shadow 日期等）在 follow-up 中进行；**不得为了变绿而放宽 compare 的比较范围**。
+6. **未签名提交**：第 1 节要求发布提交已签名或带可验证来源，当前提交未签名；签名在打 tag 时
    再做。
-6. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。除原有的镜像双
-   构建、Syft 扫描、attestation 权限、磁盘与 2 GiB 单文件上限之外，当前还有一条账号级阻断：
+7. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。除镜像双构建、
+   Syft 扫描、attestation 权限与磁盘之外，当前还有一条账号级阻断：
    GitHub Actions artifact 存储配额已耗尽，连 KB 级 fingerprint 上传都被拒。C 的 follow-up
-   会把流水线改成不依赖 OCI tar 上传（镜像 job 内跑 Syft，只传 fingerprint JSON + SBOM JSON）；
-   配额释放/提升由操作者处理。
-7. 新 CI 门禁尚未全绿：`verify.sh --full` 曾因 shellcheck 下载 404（已修）与 biome 把 warning
+   已把 OCI tar 从 artifact 与 release 中移除（镜像 job 内跑 Syft，只传 fingerprint JSON +
+   SBOM JSON，上传集约 250–300 MiB）；配额释放/提升由操作者处理。
+8. 新 CI 门禁尚未全绿：`verify.sh --full` 曾因 shellcheck 下载 404（已修）与 biome 把 warning
    判成失败而红；现在该步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
    （biome 2.5.1 不支持 `--no-errors-on-warnings`），warning 仍在 `web` job 的 `biome lint`
    里可见；需重跑确认。
-8. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
-9. 上游差异审查仍是人工门禁，未由流水线证明。
+9. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
+10. 上游差异审查仍是人工门禁，未由流水线证明。
 
 本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。

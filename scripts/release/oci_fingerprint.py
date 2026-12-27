@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Describe an OCI image archive for the double-build reproducibility check.
 
+The fingerprint is also the published image proof: OCI tars are multi-GB and
+are never uploaded, so the release carries this JSON (tar SHA-256 plus every
+blob digest) next to the image SBOM.
+
 Input is either the OCI layout directory written by BuildKit
 (`--output type=oci,dest=<dir>`) or the deterministic tar produced by
 pack_oci.py. Output is a JSON fingerprint consumed by compare_repro.py:
