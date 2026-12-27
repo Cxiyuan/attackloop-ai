@@ -53,6 +53,8 @@ GPL 义务的履行方式：本仓库 `LICENSE` 为 AGPL-3.0；上表各组件�
 | frida-tools | 14.11.0 | wxWindows Library Licence（**待法务确认**） | https://github.com/frida/frida-tools | 同上 | 既有 |
 | Android platform-tools | 37.0.3 | Android SDK License（非开源，**待法务确认**） | https://developer.android.com/studio/terms | `Dockerfile.worker` / `Dockerfile.mcp-rea` | 既有；再分发条款需法务确认 |
 | jadx-headless-mcp（jar） | 0.7.1 | **待法务确认** | https://github.com/1013503897/jadx-headless-mcp | `/opt/rea/jadx.jar` | 既有；内含 jadx（Apache-2.0） |
+| SecLists（模块字典：SNMP community strings + 默认凭据表 ssh/ftp/telnet/vnc/mssql/mysql/postgres，共 8 个文件） | commit `9d4bac77227046b9dfb13f9caa4e5f0f96377e09` | MIT（**待法务确认**） | https://github.com/danielmiessler/SecLists/tree/9d4bac77227046b9dfb13f9caa4e5f0f96377e09 | `/opt/bbot-deps/data/seclists/` | 本轮烘焙；`deploy/bbot/data-lock.env` 固定 commit + 每个文件的 SHA-256 与字节数；`deploy/bbot/bbot.yml` 把 medusa/legba 的字典指向这些路径 |
+| RetireJS `jsrepository-v4.json`（漏洞库） | commit `59fe6ea7f2349ceac1fcdfaefa5b499fb733d820`，667264 字节 | Apache-2.0（**待法务确认**） | https://github.com/RetireJS/retire.js/blob/59fe6ea7f2349ceac1fcdfaefa5b499fb733d820/repository/jsrepository-v4.json | `/opt/bbot-deps/data/retire/jsrepository-v4.json` | 本轮烘焙；`scripts/release/patch-bbot-modules.py` 让 retirejs 模块读本地库而不下载 |
 | PyTorch（jepa sidecar） | 见 `jepa_service/requirements.lock` | BSD-3-Clause | https://github.com/pytorch/pytorch | 仅 `Dockerfile.jepa` | 既有；版本由 lock 固定 |
 | Python 运行期依赖 | 见 `requirements-runtime.lock`、`requirements-bbot*.lock`、`requirements-frida.txt`、`jepa_service/requirements.lock` | 混合（Apache-2.0 / MIT / BSD / PSF 等） | 各包元数据 | 各镜像 | 完整清单见发布物中的 CycloneDX SBOM |
 | ffuf 词表（4 文件 + `fetch-seclists.sh`） | 仓库内版本 | AGPL-3.0（ARTEX 自制，非第三方再分发） | 见 `wordlists/README.md` | `/opt/wordlists` | 既有；随镜像与 zip 分发 |
@@ -67,9 +69,11 @@ GPL 义务的履行方式：本仓库 `LICENSE` 为 AGPL-3.0；上表各组件�
 - `portscan`（bbot 模块）在默认 executor 下**不可用**：masscan 需要 `root` 或
   `CAP_NET_RAW`，而 agent 进程以 uid 10001、`no-new-privileges` 运行。masscan 仍保留在
   镜像中，供将来经 owner 批准的特权路径使用；当前安全边界不变，也不提供提权包装。
-- `medusa` / `legba` 的字典与 retire.js 的漏洞库数据在运行时可能仍需外网获取；在
-  出站白名单下相关模块可能返回空结果。离线化进度以
-  [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md) 第 7 节为准。
+- `medusa` / `legba` 的字典与 retire.js 的漏洞库不再需要在运行时联网：`deploy/bbot/data-lock.env`
+  把 SecLists（commit `9d4bac7`）与 RetireJS `jsrepository-v4.json`（commit `59fe6ea`）按
+  commit + SHA-256 + 字节数固定后烘焙到 `/opt/bbot-deps/data`，`deploy/bbot/bbot.yml` 与
+  `scripts/release/patch-bbot-modules.py` 让模块读本地路径。nuclei 模板同样在构建期烘焙。
+  仍要联网的只有目标本身的探测流量；这一条待 dry-run 的断网校验证明。
 
 ## 5. 生效条件
 

@@ -17,15 +17,17 @@
 - `egress-guard` 必须显式设置 `EGRESS_MODE`；未设置即启动失败，空 scope 不再回退 `monitor`。
 - `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
 - runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
-- 运行期 Python 依赖（`requirements-runtime.lock`、`requirements-bbot*.lock`）与
-  `Dockerfile.jepa` 的 `jepa_service/requirements.lock` 均以 `--require-hashes` 安装。
-  **仍不完整**：`bbot -y --install-all-deps` 会在构建期为 module extras 再解析一次
-  pip/npm/Go，不在锁文件内；`playwright install --with-deps chromium` 下载的浏览器归档
-  没有 digest 校验；`requests`/`jinja2`/`urllib3`/`lxml` 的运行期版本仍带未修 CVE。
-  这三项列入下方"尚未关闭"。
+- 运行期 Python 依赖（`requirements-runtime.lock`、`requirements-bbot*.lock`、
+  `requirements-bbot-modules.lock`）与 `Dockerfile.jepa` 的 `jepa_service/requirements.lock`
+  均以 `--require-hashes` 安装；bbot 的 sdist 用锁内 setuptools/wheel +
+  `--no-build-isolation` 构建，不再有未哈希下载，构建步骤也不再调用
+  `bbot -y --install-all-deps`。
+- 运行期 Python 版本已升级到不含已知 CVE 的组合：`requests` 2.34.2、`urllib3` 2.8.1、
+  `jinja2` 3.1.6、`lxml` 6.2.1（以 `requirements-runtime.lock` 为准）。
 - 镜像内的 Playwright 组件（`@playwright/cli`、`@playwright/mcp`、`playwright`）由
   `deploy/playwright/package.json` + `package-lock.json` 经 `npm ci --ignore-scripts` 安装，
-  并在构建期逐包断言版本（浏览器归档不在此锁内，见上）。
+  并在构建期逐包断言版本。浏览器归档由 `deploy/playwright/browser-lock.env` 固定
+  （6 个归档的 URL + 字节数 + SHA-256），经 loopback 本地服务安装，构建期不访问 CDN。
 - 五个 Dockerfile 的 apt 源固定到 `snapshot.debian.org/20261227T000000Z`；仓库内无 yum/dnf。
 - 发布流水线已重建为 `.github/workflows/release.yml`（SBOM、SHA256SUMS、文件级 provenance、
   二进制与镜像双构建比对、dry-run 门禁）与 `.github/workflows/ci.yml`（`go` / `web` /
@@ -53,10 +55,12 @@
   安全边界不变。
 - 上游差异审查仍是人工门禁（对照上游基线 `ee55769`），未由流水线证明。
 - 镜像发布物仅 `linux/amd64`；多架构发布需另立变更（apt 运行期阶段需要 QEMU）。
-- apt 包版本只由快照时间戳间接固定，没有逐包 `=version` 断言；快照服务变更会让双构建比对失败。
-- bbot module extras（`bbot -y --install-all-deps`）在构建期动态解析，没有锁文件与哈希。
-- Playwright 浏览器归档（`playwright install --with-deps chromium`）没有 digest 校验。
-- 运行期 Python 包 `requests`、`jinja2`、`urllib3`、`lxml` 仍带未修 CVE，升级未完成。
+- apt 包版本逐个写死为 `pkg=version`（五个 Dockerfile 共 102 个 token），版本由
+  `snapshot.debian.org/20261227T000000Z` 决定；快照服务变更仍会让双构建比对失败。
+- 镜像双构建尚未证明可复现：首次 dry-run 中 6 个镜像的两份 fingerprint 全部不一致，
+  清理工作在 follow-up 中进行，不得为变绿而收窄比较范围。
+- QA 复审的 B1（bbot 断网 dry-run、portscan 与 `dns.disable` 配置）与 M2（executor 侧旧
+  wrapper 配置的升级路径）修复尚未合并与验证。
 - 发布提交未签名（第 1 节要求已签名或带可验证来源），签名在打 tag 时再做。
 - Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
 

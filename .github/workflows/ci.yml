@@ -2,8 +2,12 @@
 # pulled in: every action is pinned to a 40-character commit SHA, the token is
 # read-only, and nothing is published or uploaded.
 #
-# This job is the authoritative build and test result. A local `go build` or
-# `docker build` is not evidence; a green run here is.
+# This workflow is the authoritative result for Go, web and the static checks
+# (gofmt/vet/test, typecheck/lint/unit/build, shellcheck, race, secret scan). It
+# builds no container image: images are built, compared and scanned only by
+# .github/workflows/release.yml (a push to release-gates is its dry run), so image
+# evidence comes from there. A local `go build` or `docker build` is evidence for
+# neither.
 name: ci
 
 on:
@@ -84,7 +88,7 @@ jobs:
         # the Dockerfiles and module imports.
         run: |
           go test -count=1 ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|TestWorkerDockerfilePinsFfufMatchingMainDockerfile|TestWorkerImageShipsSkillsAtPanelPath|TestAndroidPlatformToolsPinnedInWorkerAndReaImages|TestFridaPinnedInWorkerAndReaImages|TestSandboxImagesFailClosedOnArchitectureMismatch|TestSandboxDockerfilesCopyEveryModulePackageTheyBuild'
-          go test -count=1 ./server -run 'TestDockerfilePlaywrightPinsBundleFixedChromium|TestSkillPlaywrightInstallsMatchDockerfilePins'
+          go test -count=1 ./server -run 'TestPlaywrightPackageLockMatchesDockerfilePins|TestSkillPlaywrightInstallsMatchDockerfilePins'
 
       - name: egress-guard entrypoint regression
         # EGRESS_MODE unset must abort and an empty scope must not fall back to
