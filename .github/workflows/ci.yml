@@ -375,6 +375,13 @@ jobs:
         # names speculate.
         run: python scripts/release/test-check-bbot-dns-disabled-modules.py
 
+      - name: Regression test the bbot CLI option table
+        # The wrapper refuses any argument the build-time option table does not
+        # contain, so the table itself is generated and asserted here: exact names
+        # for bbot 3.1.0, required options present, and a missing or empty table
+        # fail-closed.
+        run: python scripts/release/test-bbot-cli-options.py
+
       - name: Regression test the bbot wrapper
         # The wrapper is /usr/local/bin/bbot in the image: --no-deps always passed
         # and never duplicated, dependency-installing flags refused with exit 2,

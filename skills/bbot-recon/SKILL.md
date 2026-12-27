@@ -78,14 +78,40 @@ unavailable when only raw-socket scanning would answer.
 
 ## Recipes
 
-Common tail for every run: `-om json,txt -o bbot-output -n <intent-name> -y --no-deps`.
+Common tail for every run: `-om json,txt -o bbot-output -n <intent-name> -y`.
 Run bbot from your working directory (this intent's work directory, the
 default CWD) and keep `-o` relative: the output must land inside that
 directory, because `ingest_bbot` refuses any path outside it.
-`--no-deps` is mandatory: module dependencies are installed at build time, and a
-scan-time dependency check would run pip, which fails (or hangs) under a
-program's egress allowlist. `--no-deps` does not make every module runnable:
+Dependency control is not yours to set: the wrapper appends `--no-deps` and
+`--config deps.behavior=disable` after your last argument, so no scan installs,
+resolves or upgrades anything. `--no-deps` does not make every module runnable:
 `portscan` is still unavailable under the default executor (see above).
+
+### Wrapper rules (`bbot` on PATH)
+
+`/usr/local/bin/bbot` is a wrapper, not the venv binary. It pins the deps home,
+merges the image module config into `$HOME/.config/bbot/bbot.yml` before every
+run, and refuses any argument it cannot classify instead of passing it on:
+
+- **Exact option names only.** bbot's argparse resolves abbreviations invisibly,
+  so `--dry`, `--confi` and `--in` are refused with exit 2. Write what
+  `bbot --help` prints: `--dry-run`, `--config`, `--install-all-deps`.
+- **No combined short options.** `-vc` is refused; write `-v -c`.
+- **No dependency-control flags.** `--install-all-deps`, `--force-deps` and
+  `--retry-deps` are refused with exit 2 (the wrapper already forces the
+  dependency decisions); `--no-deps` is accepted and re-added exactly once.
+- **No `--`.** The forced options are appended after the last argument, and after
+  `--` they would become positional arguments.
+- **Config values are one line.** `-c`/`--config` values must be non-empty, must
+  contain no newline and no control characters, and must not touch `deps.*`
+  (`deps.behavior=disable` is the only accepted and the wrapper adds it).
+- Exit 1, not 2, when `HOME` is unset or empty, the image config or the merger is
+  missing, or the merge fails: those are fail-closed refusals, not usage errors.
+
+Correct: `bbot -t example.com -m sslcert,robots -n host-deep -c spider_distance=1`
+Wrong: `bbot --dry -t example.com` (abbreviation), `bbot -vc spider_distance=1`
+(combined), `bbot -c deps.behavior=install` (deps.*), `bbot -t example.com -- -m x`
+(`--`).
 
 One scan per intent, named after it (`passive-subdoms`, `takeover`, `params`).
 

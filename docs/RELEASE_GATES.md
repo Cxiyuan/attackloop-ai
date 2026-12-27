@@ -21,7 +21,7 @@
 | `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
 | egress 回归 | CI `go` job | `bash egress-guard/test_entrypoint_shim.sh` | 已接入，待绿通 |
 | 秘密扫描 | CI `secrets` job | `scripts/release/scan-secrets.sh` + `scripts/release/gitleaks.toml` | 已接入，待绿通 |
-| release 脚本回归（bbot 配置合并 / 断网检查器 / wrapper） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ bbot venv 的锁定 PyYAML 6.0.3 + `test-merge-bbot-config.py`、`test-check-bbot-dns-disabled-modules.py`、`test-bbot-wrapper.sh` | 已绿通的是合并器那一个（run 52154369802 / 52154373860）；后两个在 f3ba1ba 之后新增，待绿通 |
+| release 脚本回归（bbot 配置合并 / 断网检查器 / wrapper） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ bbot venv 的锁定 PyYAML 6.0.3 + `test-merge-bbot-config.py`、`test-check-bbot-dns-disabled-modules.py`、`test-bbot-cli-options.py`、`test-bbot-wrapper.sh` | 已绿通的是合并器那一个（run 52154369802 / 52154373860）；后两个在 f3ba1ba 之后新增，待绿通 |
 | 二进制双构建 | release `binaries` + `compare-binaries` | 5 个 target zip 逐文件 SHA-256 | 已接入，待绿通 |
 | 镜像双构建 | release `images` + `compare-images` | OCI tar SHA-256 + manifest/config/layer digest | 已接入，待绿通 |
 | SBOM | release `sbom` job | Syft 1.58.0，源码 + 6 个 OCI archive → CycloneDX JSON | 已接入，待绿通 |
@@ -315,15 +315,16 @@ bash scripts/release/scan-secrets.sh
     当前不提供提权包装，安全边界不变；`skills/bbot-recon/SKILL.md` 已按此标注。
 7. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
 8. 上游差异审查仍是人工门禁，未由流水线证明。
-9. **B1 未关闭**：`dnsdisable`/`speculate: false`/`dnsresolve: false` 与 overrides 结构化
-   merge 已入库，run 52166926026 中 **main build 1 已 success**（此前的
-   `[ERRR] ... disabled: speculate` 与 `Setup soft-failed for dnsresolve` 都不再出现）。
-   但 QA 对 ba55ec7 的静态复审仍 FAIL，B 继续修：
-   - **blocker**：wrapper 未拒绝 `--in`（bbot argparse 对 `--install-all-deps` 的唯一前缀），
-     仍可让 bbot 在末尾覆盖 `--no-deps`；
-   - major：`--confi`/`-vc` 等 config 缩写会丢操作员配置；`BBOT_SHARED_DEPS_DIR` 未固定；
-     checker/test 语义与 `scripts/release/test-bbot-wrapper.sh:237` 的 SC1007。
-   上面 barrier 未清前，B1 不计为已关闭。
+9. **B1 未关闭，QA5/B2 修复已入库待证明**：`dns.disable`/`speculate: false`/
+   `dnsresolve: false`、overrides 结构化 merge 已入库，run 52166926026 中 **main build 1 已
+   success**（`[ERRR] ... speculate` 与 `Setup soft-failed for dnsresolve` 都不再出现）。
+   73c8f05 又改掉 QA 指出的问题：wrapper 不再做字符串匹配，改为从已安装 bbot 源码生成**精确
+   选项表**（`scripts/release/bbot-cli-options.py`，含 required-option 断言），`--in`/`--confi`/
+   `-vc` 等缩写与组合短选项一律 exit 2；config 值含换行/控制字符/空值、`--`、`deps.*` 全部拒绝；
+   `BBOT_SHARED_DEPS_DIR` 固定为 `/opt/bbot-deps`；`BBOT_TESTING`/`BBOT_TEST_CONFIG_DIR` 被 unset；
+   HOME 空/unset fail-closed；checker 按 bbot loader 语义只认 internal 顶层文件。
+   **仍未由该 HEAD 的双 CI 与 main dry-run 证明**，要确认三件事：生成的选项表含 bbot 3.1.0 的
+   `--no-color`、普通位置参数（trailing args）不被吞掉、dnsresolve 的 soft-fail 不再出现。
 10. **M2 已合并但有重大问题**：`release-scripts` job 已绿（run 52154369802/52154373860），
    但 QA 指出 M2-1（image-owned 模块的**子键**语义：当前只按整块 `modules.<name>` 比较，
    子键级语义不清）、M2-2（merge 失败仅 warning，可能静默回退到运行时联网取数据）、M2-3
