@@ -1,28 +1,20 @@
 package server
 
 import (
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
-	"strings"
 	"testing"
 )
 
-// The shared browser and the browser MCP run the Chromium builds that the
-// image's Playwright packages install, with --no-sandbox. Each package must
-// stay on a release that bundles Chromium 157.0.8103.50 or later. The
-// minimums are the first releases that do, read from each release's
-// playwright-core browsers.json:
-//   - playwright 1.65.0: Chromium 158.0.8127.18 (1.64.1 ships 156.0.8078.4)
-//   - @playwright/mcp 0.0.85: 158.0.8127.18 (0.0.84 ships 157.0.8103.15)
-//   - @playwright/cli 0.1.24: 158.0.8127.18 (0.1.23 ships 157.0.8103.15)
-var playwrightMinimumPins = map[string]string{
-	"PLAYWRIGHT_VERSION":     "1.65.0",
-	"PLAYWRIGHT_MCP_VERSION": "0.0.85",
-	"PLAYWRIGHT_CLI_VERSION": "0.1.24",
-}
+// The image installs Playwright from deploy/playwright/package-lock.json and keeps
+// the same versions in the Dockerfile ARGs, which server/playwright_pins_test.go
+// previously only checked against a minimum Chromium floor. The lock is the
+// authoritative pin now: the ARG values and the locked package versions must match
+// exactly, and the skill text must name the same versions.
+var playwrightPackages = []string{"@playwright/cli", "@playwright/mcp", "playwright"}
 
 func dockerfilePlaywrightPins(t *testing.T) map[string]string {
 	t.Helper()
@@ -38,7 +30,7 @@ func dockerfilePlaywrightPins(t *testing.T) map[string]string {
 		}
 		pins[m[1]] = m[2]
 	}
-	for name := range playwrightMinimumPins {
+	for _, name := range []string{"PLAYWRIGHT_MCP_VERSION", "PLAYWRIGHT_CLI_VERSION", "PLAYWRIGHT_VERSION"} {
 		if pins[name] == "" {
 			t.Fatalf("Dockerfile has no ARG %s", name)
 		}
@@ -46,44 +38,55 @@ func dockerfilePlaywrightPins(t *testing.T) map[string]string {
 	return pins
 }
 
-// parseReleaseVersion accepts only a plain MAJOR.MINOR.PATCH release: a
-// prerelease or a tag such as "latest" does not name reviewed bytes.
-func parseReleaseVersion(v string) ([3]int, bool) {
-	var out [3]int
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, false
+func dockerfilePinForPackage(pins map[string]string, pkg string) string {
+	switch pkg {
+	case "@playwright/cli":
+		return pins["PLAYWRIGHT_CLI_VERSION"]
+	case "@playwright/mcp":
+		return pins["PLAYWRIGHT_MCP_VERSION"]
+	default:
+		return pins["PLAYWRIGHT_VERSION"]
 	}
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || strconv.Itoa(n) != p {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
 }
 
-func versionAtLeast(got, floor [3]int) bool {
-	for i := range got {
-		if got[i] != floor[i] {
-			return got[i] > floor[i]
-		}
-	}
-	return true
-}
-
-func TestDockerfilePlaywrightPinsBundleFixedChromium(t *testing.T) {
+// The Dockerfile ARGs, the lock's root dependency specs and the locked top-level
+// package versions must all agree exactly. A minimum-version check here would let
+// the image ship a package the lock does not pin (or vice versa).
+func TestPlaywrightPackageLockMatchesDockerfilePins(t *testing.T) {
 	pins := dockerfilePlaywrightPins(t)
-	for name, floor := range playwrightMinimumPins {
-		got, ok := parseReleaseVersion(pins[name])
+	raw, err := os.ReadFile(filepath.Join("..", "deploy", "playwright", "package-lock.json"))
+	if err != nil {
+		t.Fatalf("read deploy/playwright/package-lock.json: %v", err)
+	}
+	var lock struct {
+		LockfileVersion int `json:"lockfileVersion"`
+		Packages        map[string]struct {
+			Version      string            `json:"version"`
+			Dependencies map[string]string `json:"dependencies"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(raw, &lock); err != nil {
+		t.Fatalf("parse deploy/playwright/package-lock.json: %v", err)
+	}
+	if lock.LockfileVersion != 3 {
+		t.Fatalf("lockfileVersion = %d, want 3", lock.LockfileVersion)
+	}
+	root, ok := lock.Packages[""]
+	if !ok {
+		t.Fatal("package-lock has no root (\"\") package entry")
+	}
+	for _, pkg := range playwrightPackages {
+		want := dockerfilePinForPackage(pins, pkg)
+		if got := root.Dependencies[pkg]; got != want {
+			t.Errorf("package-lock root dependency %s = %q, want %q (the Dockerfile ARG)", pkg, got, want)
+		}
+		entry, ok := lock.Packages["node_modules/"+pkg]
 		if !ok {
-			t.Errorf("Dockerfile ARG %s=%s is not an exact release version", name, pins[name])
+			t.Errorf("package-lock has no node_modules/%s entry", pkg)
 			continue
 		}
-		want, _ := parseReleaseVersion(floor)
-		if !versionAtLeast(got, want) {
-			t.Errorf("Dockerfile ARG %s=%s bundles Chromium older than 157.0.8103.50; need %s or later", name, pins[name], floor)
+		if entry.Version != want {
+			t.Errorf("package-lock %s version = %q, want %q (the Dockerfile ARG)", pkg, entry.Version, want)
 		}
 	}
 }

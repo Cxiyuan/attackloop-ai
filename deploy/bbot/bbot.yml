@@ -1,0 +1,25 @@
+# Module configuration baked into the ARTEX image.
+#
+# The bbot wrapper (/usr/local/bin/bbot) copies this file to
+# $HOME/.config/bbot/bbot.yml on first use when no config exists there, so scans
+# run by the executor (HOME=/app/data/exec-home) read it too, not only root.
+# The referenced data files are installed by deploy/bbot/fetch-data.sh under
+# /opt/bbot-deps/data and are world-readable.
+#
+# gowitness uses the pinned apt chromium (installed on both architectures).
+# medusa and legba read the baked SecLists wordlists instead of the upstream
+# URLs; retirejs is patched to read
+# /opt/bbot-deps/data/retire/jsrepository-v4.json (its config has no repo path).
+modules:
+  gowitness:
+    chrome_path: /usr/bin/chromium
+  medusa:
+    snmp_wordlist: /opt/bbot-deps/data/seclists/snmp-communities.txt
+  legba:
+    ssh_wordlist: /opt/bbot-deps/data/seclists/ssh-betterdefaultpasslist.txt
+    ftp_wordlist: /opt/bbot-deps/data/seclists/ftp-betterdefaultpasslist.txt
+    telnet_wordlist: /opt/bbot-deps/data/seclists/telnet-betterdefaultpasslist.txt
+    vnc_wordlist: /opt/bbot-deps/data/seclists/vnc-betterdefaultpasslist.txt
+    mssql_wordlist: /opt/bbot-deps/data/seclists/mssql-betterdefaultpasslist.txt
+    mysql_wordlist: /opt/bbot-deps/data/seclists/mysql-betterdefaultpasslist.txt
+    postgresql_wordlist: /opt/bbot-deps/data/seclists/postgres-betterdefaultpasslist.txt
