@@ -208,6 +208,15 @@ jobs:
         working-directory: web
         run: npm ci --ignore-scripts
 
+      - name: npm audit
+        # A tag push must not publish past an advisory the CI web job would have
+        # failed on, so the same gate runs here, against the same lockfile the
+        # archives are built from. Read-only: it queries the advisory database and
+        # installs or upgrades nothing. --audit-level=high matches ci.yml: high or
+        # critical fails, moderate entries in dev-only tooling stay a triage item.
+        working-directory: web
+        run: npm audit --audit-level=high
+
       - name: Build the five target archives
         # build.sh builds the static frontend, then cross-compiles linux/darwin
         # amd64+arm64 and windows/amd64 with -trimpath and an empty build ID.
