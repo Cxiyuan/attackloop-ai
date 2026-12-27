@@ -1,0 +1,22 @@
+# Overrides appended to the throwaway HOME config of both strict bbot dry-runs
+# (Dockerfile: `cat` onto the merged /opt/bbot-deps/config/bbot.yml). They never
+# reach the image runtime config, so real scans keep DNS enabled.
+#
+# A dry-run never resolves its target, but bbot still builds the DNS helper from
+# the system resolvers; in the --network=none RUN that can fail or log errors
+# depending on the build container's resolv.conf. DNS is therefore disabled here.
+#
+# speculate is an internal module that bbot enables by default (bbot/defaults.yml
+# has `speculate: True`) and it watches DNS_NAME, so bbot 3.1.0's preset.bake()
+# rejects `dns.disable: true` with it enabled:
+#
+#   [ERRR] dnsresolve is required by these enabled modules but is disabled: speculate.
+#
+# Turning it off here keeps the dry-run offline without changing what the dry-run
+# proves. scripts/release/check-bbot-dns-disabled-modules.py re-derives this from
+# the installed bbot sources (defaults.yml plus bbot/modules/internal) before both
+# dry-runs, so a new default-enabled internal module that watches DNS_NAME fails
+# the build with the exact key to add here.
+dns:
+  disable: true
+speculate: false

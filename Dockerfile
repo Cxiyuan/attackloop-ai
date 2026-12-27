@@ -396,18 +396,22 @@ RUN set -eux; \
 # scan the same tools/cache/temp tree. /opt/bbot-deps is owned root:10001 (the
 # default executor gid); a custom -exec-gid needs that ownership adjusted.
 #
-# The wrapper also merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
-# ~/.config/bbot/bbot.yml on every invocation, replacing only the image-owned
-# modules.gowitness/medusa/legba keys and preserving the rest of the operator's
+# The wrapper (scripts/release/bbot-wrapper.sh, installed as /usr/local/bin/bbot)
+# also deep-merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
+# ~/.config/bbot/bbot.yml on every invocation, replacing only the image-owned keys
+# under modules.gowitness/medusa/legba and preserving the rest of the operator's
 # config, so executor-run scans and upgraded deployments read the baked module
-# config (local SecLists/retire.js data paths) instead of the upstream URLs. The
-# installed nuclei module is patched (with source-text assertions) to reuse the
-# baked pinned /opt/nuclei-templates tree rather than run an unpinned
+# config (local SecLists/retire.js data paths) instead of the upstream URLs. A
+# failed merge is fail-closed, and the wrapper always passes --no-deps (module
+# dependencies come from the hashed locks at build time) while refusing
+# --install-all-deps/--force-deps/--retry-deps. The installed nuclei module is
+# patched (with source-text assertions) to reuse the baked pinned
+# /opt/nuclei-templates tree rather than run an unpinned
 # `nuclei -update-templates`, and retirejs is patched to read the baked
 # jsrepository-v4.json. The dry-run RUNs after the data install are strict: a
-# non-zero exit, a Setup soft/hard failure, an [ERRR]/[CRIT] record, or a module
-# missing from the enabled table fails the build, and one RUN has no network at
-# all to prove the data paths are local.
+# Setup soft/hard failure, an [ERRR]/[CRIT] record, or a module missing from the
+# enabled table fails the build even when bbot exits 0 (the checker is the gate),
+# and one RUN has no network at all to prove the data paths are local.
 #
 # orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
 # CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
@@ -415,6 +419,12 @@ RUN set -eux; \
 # `import orjson` resolves to meteorjson. orjson itself is removed after the locked
 # installs; the assertion below fails the build if the hook is not in effect.
 ARG BBOT_VERSION=3.1.0
+# The scan modules both strict dry-runs request. It is an ARG so the two RUNs
+# below cannot drift apart. portscan is deliberately absent: it watches DNS_NAME
+# and the throwaway dry-run config disables DNS (see
+# deploy/bbot/dry-run-overrides.yml). The masscan binary itself is asserted by the
+# command -v checks above.
+ARG BBOT_DRY_RUN_MODULES=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
 COPY requirements-bbot-meteorjson.lock /tmp/requirements-bbot-meteorjson.lock
 COPY requirements-bbot-modules.lock /tmp/requirements-bbot-modules.lock
@@ -425,6 +435,7 @@ COPY scripts/release/patch-bbot-modules.py /tmp/patch-bbot-modules.py
 COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
 COPY scripts/release/check-bbot-dns-disabled-modules.py /tmp/check-bbot-dns-disabled-modules.py
 COPY scripts/release/merge-bbot-config.py /opt/bbot-deps/config/merge-bbot-config.py
+COPY scripts/release/bbot-wrapper.sh /usr/local/bin/bbot
 # arm64: retirejs's module source still names the x86-64 Node archive for its
 # ansible path; patch it to arm64 so a future forced repair fetches the right one.
 # The build itself installs no ansible/common tool downloads; chromium comes from
@@ -446,30 +457,15 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
-    rm -f /usr/local/bin/bbot; \
-    printf '%s\n' '#!/bin/sh' \
-      '# bbot keeps install-once tools and libs under $HOME by default. Agent scans run' \
-      '# as the executor, whose HOME is a volume created at runtime, so the tools baked' \
-      '# into this image must live at a fixed path every invocation shares.' \
-      'export BBOT_SHARED_DEPS_DIR="${BBOT_SHARED_DEPS_DIR:-/opt/bbot-deps}"' \
-      '# Merge the image module config into this HOME on every call; the merger' \
-      '# replaces only modules.gowitness/medusa/legba and preserves user config.' \
-      'if [ -n "${HOME:-}" ] && [ -r /opt/bbot-deps/config/bbot.yml ] && [ -r /opt/bbot-deps/config/merge-bbot-config.py ]; then' \
-      '  cfg="$HOME/.config/bbot/bbot.yml"' \
-      '  mkdir -p "$HOME/.config/bbot"' \
-      '  /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$cfg" || echo "warning: failed to merge the image bbot config into $cfg" >&2' \
-      'fi' \
-      'exec /opt/bbot/bin/bbot "$@"' > /usr/local/bin/bbot; \
     chmod 0755 /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
     fi; \
-    mkdir -p /tmp/bbot-build-home; \
-    HOME=/tmp/bbot-build-home bbot --version >/dev/null; \
+    /opt/bbot/bin/bbot --version >/dev/null; \
     /opt/bbot/bin/pip uninstall -y orjson; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
-    rm -rf /tmp/bbot-build-home /root/.bbot /root/.config/bbot /root/.cache/bbot; \
+    rm -rf /root/.bbot /root/.config/bbot /root/.cache/bbot; \
     rm -rf /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
@@ -577,9 +573,9 @@ RUN set -eux; \
 # by byte size and SHA-256 (deploy/bbot/data-lock.env); the config points the
 # medusa/legba modules at the installed paths, and the patched retirejs module
 # reads the installed jsrepository. The wrapper merges this config into the scan
-# HOME, so executor-run scans and upgraded deployments use the local data instead
-# of the upstream URLs.
-COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh /tmp/
+# HOME on every invocation, so executor-run scans and upgraded deployments use the
+# local data instead of the upstream URLs.
+COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh deploy/bbot/dry-run-overrides.yml /tmp/
 COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
 RUN set -eux; \
     install -d -o 0 -g 10001 -m 0755 /opt/bbot-deps/data /opt/bbot-deps/config; \
@@ -602,25 +598,49 @@ RUN set -eux; \
     grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml; \
     for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done; \
     head -n 1 /opt/bbot-deps/config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
-    test -r /opt/bbot-deps/config/merge-bbot-config.py
+    test -r /opt/bbot-deps/config/merge-bbot-config.py; \
+    /opt/bbot/bin/python -c 'import yaml; yaml.safe_load(open("/tmp/dry-run-overrides.yml"))'; \
+    grep -qx 'speculate: false' /tmp/dry-run-overrides.yml; \
+    grep -qx '  disable: true' /tmp/dry-run-overrides.yml; \
+    config_home=/tmp/bbot-config-check; \
+    rm -rf "$config_home"; \
+    mkdir -p "$config_home"; \
+    HOME="$config_home" bbot --version >/dev/null; \
+    head -n 1 "$config_home/.config/bbot/bbot.yml" | grep -qx '# artex-bbot-config-v2'; \
+    grep -q 'snmp_wordlist: /opt/bbot-deps/data/seclists/snmp-communities.txt' "$config_home/.config/bbot/bbot.yml"; \
+    md5sum "$config_home/.config/bbot/bbot.yml" > /tmp/bbot-config-sum; \
+    HOME="$config_home" bbot --version >/dev/null; \
+    md5sum -c /tmp/bbot-config-sum; \
+    rm -f /tmp/bbot-config-sum; \
+    rm -rf "$config_home" /root/.bbot /root/.config/bbot /root/.cache/bbot
 
-# Strict dry-run of the bbot-recon modules. The run itself must exit 0; the checker
-# fails on Setup soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on
-# any requested module missing from the ### MODULES ENABLED ### table. HOME is a
-# throwaway dir so bbot's ~/.bbot and the wrapper-merged config never touch /root.
-# DNS is disabled in that throwaway config because a dry-run never resolves the
-# target and the offline RUN must not depend on a resolver. portscan is therefore
-# not in the list: it watches DNS_NAME and bbot 3.1.0's preset.bake() rejects that
-# combination with dns.disable (the masscan binary itself is asserted by the
-# command -v checks). check-bbot-dns-disabled-modules.py enforces this invariant.
+# Strict dry-run of the bbot-recon modules. bbot can log an [ERRR] record and still
+# exit 0, so a zero exit code is not the gate: check-bbot-dry-run.py fails on Setup
+# soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on any requested
+# module missing from the ### MODULES ENABLED ### table. The `if ! bbot ...` guard
+# stays as a second, coarser check for a non-zero exit (a traceback or a CLI
+# failure). HOME is a throwaway dir so bbot's ~/.bbot and the wrapper-merged config
+# never touch /root.
+# The throwaway config is the merged image config plus
+# deploy/bbot/dry-run-overrides.yml: DNS is disabled (a dry-run never resolves the
+# target, and the offline RUN must not depend on a resolver) and the default-enabled
+# internal module speculate is turned off. speculate watches DNS_NAME, so bbot
+# 3.1.0's preset.bake() would otherwise abort the dry-run with
+# "[ERRR] dnsresolve is required by these enabled modules but is disabled: speculate."
+# portscan, the only -m module in this list that watches DNS_NAME, is absent as
+# well (masscan itself is still asserted by the command -v checks above), so no
+# requested module depends on the resolver either way. check-bbot-dns-disabled-modules.py
+# re-derives both populations (the -m list and the default-enabled internal
+# modules) from the installed bbot sources and the throwaway config, and fails
+# before bbot runs if either would trip preset.bake().
 RUN set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
+    modules="$BBOT_DRY_RUN_MODULES"; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
     /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
-    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules"; \
-    printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
+    cat /tmp/dry-run-overrides.yml >> "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
@@ -632,22 +652,22 @@ RUN set -eux; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 
 # Same dry-run with no network at all. This is the proof that the medusa and
-# retirejs setups and the nuclei template reuse need no downloads; a non-zero
-# exit, a setup failure, an error record, or a missing module fails the build.
+# retirejs setups and the nuclei template reuse need no downloads. The same
+# checker gate applies (bbot's exit code alone is not enough, see above).
 # legba is in the list, but its wordlists are read when a scan constructs a
 # command (construct_command/handle_event), not in setup: the baked paths are
 # asserted by the data RUN instead of by this dry-run.
 RUN --network=none set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
+    modules="$BBOT_DRY_RUN_MODULES"; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
     /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
-    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules"; \
-    printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
+    cat /tmp/dry-run-overrides.yml >> "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
-    rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py /tmp/check-bbot-dns-disabled-modules.py; \
+    rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py /tmp/check-bbot-dns-disabled-modules.py /tmp/dry-run-overrides.yml; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
            /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
