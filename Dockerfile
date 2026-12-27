@@ -298,13 +298,14 @@ RUN set -eux; \
       libxfixes3=1:6.0.0-2 libxkbcommon0=1.5.0-1 libxrandr2=2:1.5.2-2+b1 \
       "$SSHPASS"; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
-           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    rm -rf /var/cache/fontconfig/*
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
 # not in the file. The lock covers CPython 3.12 wheels for linux/amd64 and arm64.
 COPY requirements-runtime.lock /tmp/requirements-runtime.lock
-RUN pip install --no-cache-dir --no-compile --break-system-packages --require-hashes \
+RUN pip install --no-cache-dir --no-compile --only-binary=:all: --break-system-packages --require-hashes \
       -r /tmp/requirements-runtime.lock \
     && rm -f /tmp/requirements-runtime.lock \
     && rm -rf /root/.cache/pip /tmp/pip-* \
@@ -370,11 +371,14 @@ RUN set -eux; \
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
 # isolate it from the image python, installed from fully hashed locks for CPython
-# 3.12: requirements-bbot.lock (the 60-package base install),
-# requirements-bbot-meteorjson.lock, and requirements-bbot-modules.lock (the pip
-# closure of every module's deps_pip, generated from bbot 3.1.0's own metadata).
-# Module pip dependencies are no longer resolved during the build or by a scan: the
-# module lock pins them, the assertion below fails if a module declares a pip
+# 3.12: requirements-bbot.lock (the base install plus the setuptools/wheel build
+# backend for wordninja, its only sdist), requirements-bbot-meteorjson.lock, and
+# requirements-bbot-modules.lock (the pip closure of every module's deps_pip,
+# generated from bbot 3.1.0's own metadata, plus the setuptools backend for
+# pluginbase). All three install with --no-build-isolation after their backend is
+# installed with --no-deps, so pip never downloads an unhashed build dependency.
+# Module pip dependencies are no longer resolved during the build or by a scan:
+# the module lock pins them, the assertion below fails if a module declares a pip
 # dependency the lock did not install, and scans run with --no-deps under an
 # egress allowlist.
 #
@@ -383,10 +387,19 @@ RUN set -eux; \
 # is a runtime volume, so bbot's default $HOME-based tools dir would not contain the
 # tools baked into this image. The fixed shared dir lets the retirejs module resolve
 # its Node/retire layout (/opt/bbot-deps/tools/node and retirejs) and gives every
-# scan the same tools/cache/temp tree. The nuclei module normally runs
-# `nuclei -update-templates` on its first setup; that would fetch unpinned templates
-# at build or scan time, so the installed module is patched to reuse the baked,
-# pinned /opt/nuclei-templates tree linked at /opt/bbot-deps/tools/nuclei-state.
+# scan the same tools/cache/temp tree. /opt/bbot-deps is owned root:10001 (the
+# default executor gid); a custom -exec-gid needs that ownership adjusted.
+#
+# The wrapper also seeds /opt/bbot-deps/config/bbot.yml into the scan HOME's
+# ~/.config/bbot/bbot.yml once, so executor-run scans read the baked module
+# config (local SecLists/retire.js data paths) instead of the upstream URLs. The
+# installed nuclei module is patched (with source-text assertions) to reuse the
+# baked pinned /opt/nuclei-templates tree rather than run an unpinned
+# `nuclei -update-templates`, and retirejs is patched to read the baked
+# jsrepository-v4.json. The dry-run RUNs after the data install are strict: a
+# non-zero exit, a Setup soft/hard failure, an [ERRR]/[CRIT] record, or a module
+# missing from the enabled table fails the build, and one RUN has no network at
+# all to prove the data paths are local.
 #
 # orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
 # CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
@@ -399,23 +412,25 @@ COPY requirements-bbot-meteorjson.lock /tmp/requirements-bbot-meteorjson.lock
 COPY requirements-bbot-modules.lock /tmp/requirements-bbot-modules.lock
 COPY scripts/release/assert-bbot-module-deps.py /tmp/assert-bbot-module-deps.py
 COPY scripts/release/install-bbot-modules.sh /tmp/install-bbot-modules.sh
+COPY scripts/release/install-bbot-base.sh /tmp/install-bbot-base.sh
+COPY scripts/release/patch-bbot-modules.py /tmp/patch-bbot-modules.py
+COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
 # arm64: retirejs's module source still names the x86-64 Node archive for its
 # ansible path; patch it to arm64 so a future forced repair fetches the right one.
 # The build itself installs no ansible/common tool downloads; chromium comes from
 # the pinned apt package installed earlier in this stage.
 RUN set -eux; \
     python -m venv /opt/bbot; \
-    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot.lock; \
-    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
+    sh /tmp/install-bbot-base.sh /opt/bbot/bin/python /tmp/requirements-bbot.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes --no-build-isolation -r /tmp/requirements-bbot-meteorjson.lock; \
     sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
-    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh; \
+    /opt/bbot/bin/python -c 'import importlib.metadata as m; assert m.version("wordninja") == "2.0.0"; assert m.version("pluginbase") == "1.0.1"; assert m.version("setuptools") == "84.2.1"; assert m.version("wheel") == "0.48.0"'; \
+    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh /tmp/install-bbot-base.sh; \
     rm -rf /root/.cache/pip /tmp/pip-*; \
     find /opt/bbot -name __pycache__ -type d -prune -exec rm -rf {} +; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps /opt/bbot-deps/tools /opt/bbot-deps/cache /opt/bbot-deps/temp /opt/bbot-deps/lib; \
-    nuclei_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "nuclei.py"))')"; \
-    grep -q 'if not uncontended and self._templates_installed():' "$nuclei_py"; \
-    sed -i 's/if not uncontended and self._templates_installed():/if self._templates_installed():/' "$nuclei_py"; \
-    ! grep -q 'if not uncontended and self._templates_installed():' "$nuclei_py"; \
+    /opt/bbot/bin/python /tmp/patch-bbot-modules.py; \
+    rm -f /tmp/patch-bbot-modules.py; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/tools/nuclei-state; \
     ln -sfn /opt/nuclei-templates /opt/bbot-deps/tools/nuclei-state/templates; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
@@ -427,27 +442,29 @@ RUN set -eux; \
       '# as the executor, whose HOME is a volume created at runtime, so the tools baked' \
       '# into this image must live at a fixed path every invocation shares.' \
       'export BBOT_SHARED_DEPS_DIR="${BBOT_SHARED_DEPS_DIR:-/opt/bbot-deps}"' \
+      '# Seed the image module config into this HOME once; an existing config wins.' \
+      'if [ -n "${HOME:-}" ] && [ -r /opt/bbot-deps/config/bbot.yml ]; then' \
+      '  cfg="$HOME/.config/bbot/bbot.yml"' \
+      '  if [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then' \
+      '    mkdir -p "$HOME/.config/bbot" && cp /opt/bbot-deps/config/bbot.yml "$cfg"' \
+      '  fi' \
+      'fi' \
       'exec /opt/bbot/bin/bbot "$@"' > /usr/local/bin/bbot; \
     chmod 0755 /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
     fi; \
-    mkdir -p /root/.config/bbot; \
-    if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
-      printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
-    fi; \
-    bbot --version >/dev/null; \
+    mkdir -p /tmp/bbot-build-home; \
+    HOME=/tmp/bbot-build-home bbot --version >/dev/null; \
     /opt/bbot/bin/pip uninstall -y orjson; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
-    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei >/dev/null 2>&1 || true; \
-    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei --no-color >/tmp/bbot-dry.log 2>&1 || true; \
-    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
-    rm -f /tmp/bbot-dry.log; \
-    rm -rf /root/.cache/bbot /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+    rm -rf /tmp/bbot-build-home /root/.bbot /root/.config/bbot /root/.cache/bbot; \
+    rm -rf /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
-           /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache
-
+           /opt/bbot-deps/tools/sudo_askpass.py \
+           /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 
 # Preinstall Playwright MCP and CLI so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
@@ -544,6 +561,68 @@ RUN set -eux; \
     test -x /opt/bbot-deps/tools/retirejs/node_modules/.bin/retire; \
     test -d /opt/bbot-deps/tools/nuclei-state/templates/http; \
     grep -q 'BBOT_SHARED_DEPS_DIR' /usr/local/bin/bbot
+
+# Bake bbot's module data and config. Sources are commit-pinned raw URLs, checked
+# by byte size and SHA-256 (deploy/bbot/data-lock.env); the config points the
+# medusa/legba modules at the installed paths, and the patched retirejs module
+# reads the installed jsrepository. The wrapper seeds this config into the scan
+# HOME, so executor-run scans use the local data instead of the upstream URLs.
+COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh /tmp/
+COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
+RUN set -eux; \
+    install -d -o 0 -g 10001 -m 0755 /opt/bbot-deps/data /opt/bbot-deps/config; \
+    sh /tmp/fetch-data.sh /tmp/data-lock.env /opt/bbot-deps/data; \
+    install -o 0 -g 10001 -m 0644 /tmp/bbot-modules.yml /opt/bbot-deps/config/bbot.yml; \
+    rm -f /tmp/data-lock.env /tmp/fetch-data.sh /tmp/bbot-modules.yml; \
+    test -s /opt/bbot-deps/data/seclists/snmp-communities.txt; \
+    test -s /opt/bbot-deps/data/seclists/ssh-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/ftp-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/telnet-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/vnc-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/mssql-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/mysql-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/seclists/postgres-betterdefaultpasslist.txt; \
+    test -s /opt/bbot-deps/data/retire/jsrepository-v4.json; \
+    /opt/bbot/bin/python -c 'import yaml; yaml.safe_load(open("/opt/bbot-deps/config/bbot.yml"))'; \
+    /opt/bbot/bin/python -c 'import json; assert json.load(open("/opt/bbot-deps/data/retire/jsrepository-v4.json"))'; \
+    retire_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "retirejs.py"))')"; \
+    grep -q '/opt/bbot-deps/data/retire/jsrepository-v4.json' "$retire_py"; \
+    grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml
+
+# Strict dry-run of the bbot-recon modules. The run itself must exit 0; the checker
+# fails on Setup soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on
+# any requested module missing from the ### MODULES ENABLED ### table. HOME is a
+# throwaway dir so bbot's ~/.bbot and the wrapper-seeded config never touch /root.
+RUN set -eux; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
+    home=/tmp/bbot-dryrun-home; \
+    rm -rf "$home"; \
+    if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
+    /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
+    rm -f /tmp/bbot-dryrun.log; \
+    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
+           /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+           /opt/bbot-deps/tools/nuclei-templates.lock \
+           /opt/bbot-deps/tools/sudo_askpass.py \
+           /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
+
+# Same dry-run with no network at all. This is the proof that the medusa/retirejs/
+# legba data paths and the nuclei template reuse need no downloads; a non-zero
+# exit, a setup failure, an error record, or a missing module fails the build.
+RUN --network=none set -eux; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
+    home=/tmp/bbot-offline-home; \
+    rm -rf "$home"; \
+    if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
+    /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
+    rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py; \
+    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
+           /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+           /opt/bbot-deps/tools/nuclei-templates.lock \
+           /opt/bbot-deps/tools/sudo_askpass.py \
+           /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
