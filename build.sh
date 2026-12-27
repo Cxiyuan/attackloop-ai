@@ -210,6 +210,15 @@ package_binary() {
   rm -rf "$package_root/wordlists/seclists" "$package_root/wordlists/upstream" "$package_root/wordlists/.cache"
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
+  # Third-party notice: the package carries the skills and wordlists that drive
+  # the bundled tools, so the notice ships in every zip too. It is a draft until
+  # owner/legal sign it off (see THIRD_PARTY_NOTICES.md); its content is not
+  # generated here.
+  if [ -f THIRD_PARTY_NOTICES.md ]; then
+    cp THIRD_PARTY_NOTICES.md "$package_root/THIRD_PARTY_NOTICES.md"
+  else
+    die "THIRD_PARTY_NOTICES.md is missing; every package must carry it"
+  fi
   # Reproducible archive: two builds of the same tree must produce the same
   # bytes. zip stores each entry's mtime (the DOS field survives -X), so pin
   # every mtime to 1980-01-01 00:00 UTC, the earliest timestamp the format can

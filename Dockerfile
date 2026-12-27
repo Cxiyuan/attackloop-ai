@@ -662,6 +662,10 @@ RUN chmod 0711 /app \
 # when the container runs without docker-compose.yml's no-new-privileges.
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY skills/ /app/skills/
+# Third-party components shipped in this image (gowitness, legba, medusa, masscan,
+# sqlmap, bbot, nuclei, Playwright/Chromium, ...) with their versions, licences and
+# source URLs. Draft until owner/legal sign it off; it travels with the image.
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 # Declared last: an ARG is part of the cache key of every RUN after it, and the
 # revision changes on each commit, so declaring it earlier rebuilt the whole stage.
 ARG ARTEX_VERSION=dev

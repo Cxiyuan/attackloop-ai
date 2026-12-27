@@ -112,7 +112,10 @@
       限制见第 6.4 节。尚未实际运行。
 - [ ] 发布物包含 `THIRD_PARTY_NOTICES.md`，列全镜像内的第三方组件、版本、许可证与源码地址；
       GPL/AGPL 组件（gowitness、legba、medusa、masscan、sqlmap、bbot）提供对应源码获取方式。
-      现状：文件已入库（草稿，**未签署**）；镜像内 `COPY` 与 zip 打包接线待 B 分支定稿后补上。
+      现状：文件已入库（草稿，**未签署**）；打包已接线——主/worker/mcp-rea/jepa 四个镜像
+      `COPY` 到 `/app/THIRD_PARTY_NOTICES.md`，`build.sh` 的 `package_binary` 复制进每个
+      release zip（缺文件直接 `die`）；runner 与 egress-proxy 不额外引入第三方组件，只有发行版
+      基础镜像，未放置副本。
 - [ ] 发布说明写明版本、上游基线 commit、差异摘要、依赖变更与已知风险。
       自动项：tag 事件的 `release` job 用 `render_release_notes.py` 渲染；
       模板为 `docs/release-notes-template.md`。上游基线固定为 `ee55769`。
@@ -284,7 +287,8 @@ bash scripts/release/scan-secrets.sh
    里可见；需重跑确认。
 9. **第三方组件声明未签署**：`THIRD_PARTY_NOTICES.md` 为草稿，GPL/AGPL 组件
    （gowitness/legba GPL-3.0、medusa/sqlmap GPL-2.0、bbot AGPL-3.0、masscan AGPL-3.0 待确认）
-   的"聚合 / 衍生"定性待法务；该文件尚未随镜像与 zip 分发（接线在 B 分支定稿后补）。
+   的"聚合 / 衍生"定性待法务。分发接线已入库（四个镜像 + 每个 release zip），但**未经镜像
+   构建与打包验证**，且签字前不得对外声称合规已确认。
 10. **`portscan` 在默认 executor 下不可用**：masscan 需要 root/`CAP_NET_RAW`，agent 以
     uid 10001 + `no-new-privileges` 运行。masscan 保留在镜像中供将来经批准的特权路径使用，
     当前不提供提权包装，安全边界不变；`skills/bbot-recon/SKILL.md` 已按此标注。

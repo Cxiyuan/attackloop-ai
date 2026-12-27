@@ -38,6 +38,9 @@ RUN groupadd -g 10002 jepa && useradd -u 10002 -g 10002 -d /nonexistent -s /usr/
     && install -d -o 10002 -g 10002 -m 0770 /data/jepa
 WORKDIR /app
 COPY jepa_service/src/jepa_service /app/jepa_service
+# PyTorch and its dependency set are third-party components; the notice travels
+# with the image.
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 # All interfaces inside the container: the internal network (Compose) or the
 # NetworkPolicy (Helm) decides who reaches the port, and every request needs
 # the bearer token. ARTEX_JEPA_TOKEN is given at run time, never built in.

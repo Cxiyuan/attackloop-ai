@@ -209,6 +209,10 @@ RUN chmod -R a+rX /opt/wordlists
 # Panel's default skill dir, so ${SKILL_DIR} paths resolve for Bash run here.
 COPY skills/ /app/skills/
 RUN chmod -R a+rX /app/skills
+# The worker runs the same third-party tools (ffuf, adb, frida, ...) as the main
+# image; ship the same notice next to the skills. COPY mode is 0644 root:root, so
+# the unprivileged executor can read it without a chown.
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 
 USER 10001:10001
 WORKDIR /workspace

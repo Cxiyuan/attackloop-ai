@@ -122,6 +122,9 @@ ENV JAVA_HOME=/opt/java/openjdk \
     JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/workspace/.rea-tmp \
     TMPDIR=/workspace/.rea-tmp \
     XDG_CACHE_HOME=/workspace/.rea-cache
+# Node, the jadx MCP jar and the REA npm tree are third-party components; the
+# notice travels with the image.
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 WORKDIR /workspace
 USER 10001:10001
 CMD ["/usr/local/bin/rea-task", "mcp"]
