@@ -178,9 +178,8 @@ RUN set -eux; \
 # ---------------------------------------------------------------- runtime ---
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
-# Same fixed snapshot as the tools stage. The sources.list stays in place, so the
-# later arm64 chromium install (bbot block) and `playwright install --with-deps`
-# also read the archived suites instead of the live mirrors.
+# Same fixed snapshot as the tools stage. The sources.list stays in place so any
+# later apt call in this stage reads the same archive state.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -264,45 +263,53 @@ RUN set -eux; \
 
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
-# isolate it from the image python, installed from a fully hashed lock
-# (requirements-bbot.lock, 60 packages, generated for CPython 3.12). Module
-# dependencies are preinstalled (--install-all-deps) so scans never need pip at
-# runtime, which would fail under a program's egress allowlist. The lock pins the
-# base install; bbot's module extras are still resolved by --install-all-deps.
+# isolate it from the image python, installed from fully hashed locks for CPython
+# 3.12: requirements-bbot.lock (the 60-package base install),
+# requirements-bbot-meteorjson.lock, and requirements-bbot-modules.lock (the pip
+# closure of every module's deps_pip, generated from bbot 3.1.0's own metadata).
+# Module pip dependencies are no longer resolved during the build or by a scan: the
+# module lock pins them, the assertion below fails if a module declares a pip
+# dependency the lock did not install, and scans run with --no-deps under an
+# egress allowlist.
 #
 # orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
 # CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
 # the reported flaws; meteorjson-orjson installs a .pth import hook so bbot's
-# `import orjson` resolves to meteorjson. orjson itself is removed after bbot's
-# own dependency install; the assertion below fails the build if the hook is not
-# in effect.
+# `import orjson` resolves to meteorjson. orjson itself is removed after the locked
+# installs; the assertion below fails the build if the hook is not in effect.
 ARG BBOT_VERSION=3.1.0
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
 COPY requirements-bbot-meteorjson.lock /tmp/requirements-bbot-meteorjson.lock
-# arm64: bbot's Chrome and retirejs's Node are x86-64; use native builds.
+COPY requirements-bbot-modules.lock /tmp/requirements-bbot-modules.lock
+COPY scripts/release/assert-bbot-module-deps.py /tmp/assert-bbot-module-deps.py
+COPY scripts/release/install-bbot-modules.sh /tmp/install-bbot-modules.sh
+# arm64: retirejs's module source still names the x86-64 Node archive for its
+# ansible path; patch it to arm64 so a future forced repair fetches the right one.
+# The build itself installs no ansible/common tool downloads; chromium comes from
+# the pinned apt package installed earlier in this stage.
 RUN set -eux; \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
     /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
-    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock; \
+    sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
+    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
+    /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
+    rm -f /tmp/assert-bbot-module-deps.py; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
-      apt-get update; \
-      apt-get install -y --no-install-recommends chromium; \
-      rm -rf /var/lib/apt/lists/*; \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
     fi; \
-    bbot -y --install-all-deps; \
+    mkdir -p /root/.config/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
     bbot --version >/dev/null; \
     /opt/bbot/bin/pip uninstall -y orjson; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
 
 
@@ -321,12 +328,22 @@ RUN set -eux; \
 ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
 ARG PLAYWRIGHT_VERSION=1.65.1
-COPY deploy/playwright/package.json deploy/playwright/package-lock.json /opt/playwright-tools/
+COPY deploy/playwright/package.json deploy/playwright/package-lock.json \
+     deploy/playwright/browser-lock.env deploy/playwright/install-verified-browsers.sh \
+     /opt/playwright-tools/
 # npm ci verifies every tarball against the lock's integrity hash. --ignore-scripts
 # keeps npm lifecycle scripts out of the build; the browser downloads happen only in
 # the explicit install lines below. The three names the image exposes on PATH are
 # linked into /usr/local/bin, and both tools resolve their playwright-core from the
 # locked tree instead of a global prefix.
+#
+# The Chromium, headless-shell and ffmpeg archives are not fetched by Playwright from
+# the CDN: install-verified-browsers.sh downloads the exact URLs pinned in
+# browser-lock.env with curl over HTTPS, checks the pinned size and SHA-256, and
+# serves them from a loopback HTTP server through PLAYWRIGHT_DOWNLOAD_HOST. The same
+# verified archives are used by the playwright install and by the playwright-core
+# copy @playwright/mcp resolves. System dependencies come from the pinned apt list
+# earlier in this stage, so no --with-deps run resolves them at build time.
 RUN set -eux; \
     cd /opt/playwright-tools; \
     node -e 'const p=require("/opt/playwright-tools/package.json"); const want={"@playwright/cli":process.env.PLAYWRIGHT_CLI_VERSION,"@playwright/mcp":process.env.PLAYWRIGHT_MCP_VERSION,"playwright":process.env.PLAYWRIGHT_VERSION}; for (const name of Object.keys(want)) { if (p.dependencies[name]!==want[name]) { throw new Error("package.json pins "+name+"@"+p.dependencies[name]+", Dockerfile ARG is "+want[name]); } }'; \
@@ -338,12 +355,12 @@ RUN set -eux; \
     ln -sf /opt/playwright-tools/node_modules/.bin/playwright-cli /usr/local/bin/playwright-cli; \
     ln -sf /opt/playwright-tools/node_modules/.bin/playwright-mcp /usr/local/bin/playwright-mcp; \
     playwright-cli --help; \
-    playwright install --with-deps chromium; \
     mcp_core="$(node -e 'const p=require("path"); const {createRequire}=require("module"); const r=createRequire("/opt/playwright-tools/node_modules/@playwright/mcp/cli.js"); process.stdout.write(p.dirname(r.resolve("playwright-core/package.json")))')"; \
     echo "playwright-core loaded by @playwright/mcp: $mcp_core"; \
     test -f "$mcp_core/cli.js"; \
-    node "$mcp_core/cli.js" install chromium; \
-    rm -rf /var/lib/apt/lists/*
+    export MCP_PLAYWRIGHT_CORE="$mcp_core"; \
+    sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
+      sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
