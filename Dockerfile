@@ -421,6 +421,7 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
+    rm -f /usr/local/bin/bbot; \
     printf '%s\n' '#!/bin/sh' \
       '# bbot keeps install-once tools and libs under $HOME by default. Agent scans run' \
       '# as the executor, whose HOME is a volume created at runtime, so the tools baked' \
@@ -535,7 +536,7 @@ RUN set -eux; \
     timeout 10 gowitness version | grep -q '3\.1\.1'; \
     timeout 10 fingerprintx --help >/dev/null; \
     timeout 10 legba --version | grep -q '1\.1\.1'; \
-    timeout 10 medusa -d | grep -qi 'snmp'; \
+    timeout 10 medusa -d 2>&1 | grep -qi 'snmp'; \
     masscan --version 2>&1 | grep -q '1\.3\.2'; \
     nuclei -version 2>&1 | grep -q '3\.11\.1'; \
     test "$(retire --version)" = "5.3.0"; \
