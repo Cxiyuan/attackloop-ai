@@ -14,14 +14,21 @@
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS web
+# Fixed locale/timezone and npm settings. The npm update check, fund and audit
+# output are not part of the image, and a fixed locale keeps generated files
+# identical across build hosts.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 # Cache mounts keep npm, Next.js and Go caches between builds, so an update
 # recompiles only what changed. They are not part of the image.
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts \
+    && rm -rf /root/.npm/_logs
 COPY web/ ./
-RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
+RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static \
+    && rm -rf /root/.npm/_logs
 
 # ------------------------------------------------------------- Go binary ---
 # Pinned to the exact Go release go.mod requires. The official image sets
@@ -29,6 +36,8 @@ RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
 # bump this together with the go line in go.mod. The binary is CGO-free, so this
 # stage runs on the build platform and cross-compiles to $TARGETARCH without QEMU.
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+# Fixed locale/timezone for the same reason as the web stage.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -73,6 +82,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # sqlmap has no release binaries: it is a shallow clone of a pinned tag, checked
 # against the expected commit, which is the same idea.
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
+# Fixed locale/timezone and a non-interactive apt frontend: no prompt text or
+# translation is written into the image, so a rebuild renders identical files.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 ARG TARGETARCH
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
@@ -108,8 +120,11 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git unzip; \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+      ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
+      git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; \
@@ -177,11 +192,27 @@ RUN set -eux; \
 
 # ---------------------------------------------------------------- runtime ---
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+# Fixed locale/timezone, non-interactive apt, no Python bytecode writes and no
+# npm notifier/fund/audit output: all of it would otherwise be build-host or
+# build-day specific. PYTHONDONTWRITEBYTECODE also keeps later imports in the
+# image from creating __pycache__ inside the locked layer.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ARG TARGETARCH
-# Same fixed snapshot as the tools stage. The sources.list stays in place, so the
-# later arm64 chromium install (bbot block) and `playwright install --with-deps`
-# also read the archived suites instead of the live mirrors.
+# Same fixed snapshot as the tools stage. Every direct package is pinned to the
+# version that snapshot's Packages indexes list (bookworm main/updates/security).
+# chromium serves bbot's gowitness module; make, gcc, p7zip-full, libssl-dev and
+# openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
+# finds nothing to install; the rest of the additions are Playwright 1.65.1's
+# Debian 12 install-deps set, so `playwright install chromium` runs without
+# --with-deps and resolves nothing at build time.
 RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) SSHPASS="sshpass=1.09-1+b1" ;; \
+      arm64) SSHPASS="sshpass=1.09-1" ;; \
+      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
@@ -190,20 +221,45 @@ RUN set -eux; \
       > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-      arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
-      python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
-      hashcat hydra john ncrack openssh-client ssh-audit sshpass; \
-    rm -rf /var/lib/apt/lists/*
+      ca-certificates=20250419~deb12u2 ripgrep=13.0.0-4+b2 curl=7.88.1-10+deb12u15 \
+      wget=1.21.3-1+deb12u1 vim=2:9.0.1378-2+deb12u2 git=1:2.39.5-0+deb12u3 \
+      jq=1.6-2.1+deb12u3 unzip=6.0-28+deb12u1 xz-utils=5.4.1-1+deb12u2 \
+      dnsutils=1:9.18.49-1~deb12u3 iputils-ping=3:20221126-1+deb12u1 \
+      netcat-openbsd=1.219-1 inetutils-telnet=2:2.4-2+deb12u3 whois=5.5.17 \
+      nmap=7.93+dfsg1-1 arp-scan=1.10.0-2 arping=2.23-1 fping=5.1-1 iproute2=6.1.0-3 \
+      netdiscover=0.10-3 net-tools=2.10-0.1+deb12u2 nfs-common=1:2.6.2-4+deb12u1 \
+      python3-impacket=0.10.0-4 python3-paramiko=2.12.0-2 python3-scapy=2.5.0+dfsg-2 \
+      rpcbind=1.2.6-6+b1 sqlite3=3.40.1-2+deb12u2 xxd=2:9.0.1378-2+deb12u2 \
+      hashcat=6.2.6+ds1-1+b1 hydra=9.4-1 john=1.9.0-2 ncrack=0.7+debian-4 \
+      openssh-client=1:9.2p1-2+deb12u10 ssh-audit=2.5.0-1 \
+      make=4.3-4.1 gcc=4:12.2.0-3 p7zip-full=16.02+really26.02+dfsg-0+deb12u1 \
+      libssl-dev=3.0.22-1~deb12u2 openssl=3.0.22-1~deb12u2 \
+      chromium=156.0.8078.159-1~deb12u1 xvfb=2:21.1.7-3+deb12u13 \
+      fonts-noto-color-emoji=2.042-0+deb12u1 fonts-unifont=1:15.0.01-2 \
+      libfontconfig1=2.14.1-4 libfreetype6=2.12.1+dfsg-5+deb12u4 \
+      xfonts-scalable=1:1.0.3-1.3 fonts-liberation=1:1.07.4-11 \
+      fonts-ipafont-gothic=00303-23 fonts-wqy-zenhei=0.9.45-8 \
+      fonts-tlwg-loma-otf=1:0.7.3-1 fonts-freefont-ttf=20120503-10 \
+      libasound2=1.2.8-1+b1 libatk-bridge2.0-0=2.46.0-5 libatk1.0-0=2.46.0-5 \
+      libatspi2.0-0=2.46.0-5 libcairo2=1.16.0-7 libcups2=2.4.2-3+deb12u11 \
+      libdbus-1-3=1.14.10-1~deb12u2 libdrm2=2.4.114-1+b1 libgbm1=22.3.6-1+deb12u2 \
+      libglib2.0-0=2.74.6-2+deb12u9 libnspr4=2:4.35-1 libnss3=2:3.87.1-1+deb12u4 \
+      libpango-1.0-0=1.50.12+ds-1 libx11-6=2:1.8.4-2+deb12u2 libxcb1=1.15-1 \
+      libxcomposite1=1:0.4.5-1 libxdamage1=1:1.1.6-1 libxext6=2:1.3.4-1+b1 \
+      libxfixes3=1:6.0.0-2 libxkbcommon0=1.5.0-1 libxrandr2=2:1.5.2-2+b1 \
+      "$SSHPASS"; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
 # not in the file. The lock covers CPython 3.12 wheels for linux/amd64 and arm64.
 COPY requirements-runtime.lock /tmp/requirements-runtime.lock
-RUN pip install --no-cache-dir --break-system-packages --require-hashes \
+RUN pip install --no-cache-dir --no-compile --break-system-packages --require-hashes \
       -r /tmp/requirements-runtime.lock \
-    && rm -f /tmp/requirements-runtime.lock
+    && rm -f /tmp/requirements-runtime.lock \
+    && rm -rf /root/.cache/pip /tmp/pip-* \
+    && find /usr/local/lib/python3.12/site-packages -name __pycache__ -type d -prune -exec rm -rf {} +
 # Node 22 from the official nodejs.org tarball: bookworm's apt nodejs is 18,
 # Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
 # workflows. Verified against a digest pinned here rather than against the fetched
@@ -264,46 +320,58 @@ RUN set -eux; \
 
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
-# isolate it from the image python, installed from a fully hashed lock
-# (requirements-bbot.lock, 60 packages, generated for CPython 3.12). Module
-# dependencies are preinstalled (--install-all-deps) so scans never need pip at
-# runtime, which would fail under a program's egress allowlist. The lock pins the
-# base install; bbot's module extras are still resolved by --install-all-deps.
+# isolate it from the image python, installed from fully hashed locks for CPython
+# 3.12: requirements-bbot.lock (the 60-package base install),
+# requirements-bbot-meteorjson.lock, and requirements-bbot-modules.lock (the pip
+# closure of every module's deps_pip, generated from bbot 3.1.0's own metadata).
+# Module pip dependencies are no longer resolved during the build or by a scan: the
+# module lock pins them, the assertion below fails if a module declares a pip
+# dependency the lock did not install, and scans run with --no-deps under an
+# egress allowlist.
 #
 # orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
 # CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
 # the reported flaws; meteorjson-orjson installs a .pth import hook so bbot's
-# `import orjson` resolves to meteorjson. orjson itself is removed after bbot's
-# own dependency install; the assertion below fails the build if the hook is not
-# in effect.
+# `import orjson` resolves to meteorjson. orjson itself is removed after the locked
+# installs; the assertion below fails the build if the hook is not in effect.
 ARG BBOT_VERSION=3.1.0
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
 COPY requirements-bbot-meteorjson.lock /tmp/requirements-bbot-meteorjson.lock
-# arm64: bbot's Chrome and retirejs's Node are x86-64; use native builds.
+COPY requirements-bbot-modules.lock /tmp/requirements-bbot-modules.lock
+COPY scripts/release/assert-bbot-module-deps.py /tmp/assert-bbot-module-deps.py
+COPY scripts/release/install-bbot-modules.sh /tmp/install-bbot-modules.sh
+# arm64: retirejs's module source still names the x86-64 Node archive for its
+# ansible path; patch it to arm64 so a future forced repair fetches the right one.
+# The build itself installs no ansible/common tool downloads; chromium comes from
+# the pinned apt package installed earlier in this stage.
 RUN set -eux; \
     python -m venv /opt/bbot; \
-    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
-    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
-    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
+    sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
+    rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh; \
+    rm -rf /root/.cache/pip /tmp/pip-*; \
+    find /opt/bbot -name __pycache__ -type d -prune -exec rm -rf {} +; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
+    /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
+    rm -f /tmp/assert-bbot-module-deps.py; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
-      apt-get update; \
-      apt-get install -y --no-install-recommends chromium; \
-      rm -rf /var/lib/apt/lists/*; \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
     fi; \
-    bbot -y --install-all-deps; \
+    mkdir -p /root/.config/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
     bbot --version >/dev/null; \
     /opt/bbot/bin/pip uninstall -y orjson; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
-    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
+    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
+    rm -f /tmp/bbot-dry.log; \
+    rm -rf /root/.cache/bbot
 
 
 # Preinstall Playwright MCP and CLI so no network download is needed at runtime.
@@ -321,16 +389,27 @@ RUN set -eux; \
 ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
 ARG PLAYWRIGHT_VERSION=1.65.1
-COPY deploy/playwright/package.json deploy/playwright/package-lock.json /opt/playwright-tools/
+COPY deploy/playwright/package.json deploy/playwright/package-lock.json \
+     deploy/playwright/browser-lock.env deploy/playwright/install-verified-browsers.sh \
+     /opt/playwright-tools/
 # npm ci verifies every tarball against the lock's integrity hash. --ignore-scripts
 # keeps npm lifecycle scripts out of the build; the browser downloads happen only in
 # the explicit install lines below. The three names the image exposes on PATH are
 # linked into /usr/local/bin, and both tools resolve their playwright-core from the
 # locked tree instead of a global prefix.
+#
+# The Chromium, headless-shell and ffmpeg archives are not fetched by Playwright from
+# the CDN: install-verified-browsers.sh downloads the exact URLs pinned in
+# browser-lock.env with curl over HTTPS, checks the pinned size and SHA-256, and
+# serves them from a loopback HTTP server through PLAYWRIGHT_DOWNLOAD_HOST. The same
+# verified archives are used by the playwright install and by the playwright-core
+# copy @playwright/mcp resolves. System dependencies come from the pinned apt list
+# earlier in this stage, so no --with-deps run resolves them at build time.
 RUN set -eux; \
     cd /opt/playwright-tools; \
     node -e 'const p=require("/opt/playwright-tools/package.json"); const want={"@playwright/cli":process.env.PLAYWRIGHT_CLI_VERSION,"@playwright/mcp":process.env.PLAYWRIGHT_MCP_VERSION,"playwright":process.env.PLAYWRIGHT_VERSION}; for (const name of Object.keys(want)) { if (p.dependencies[name]!==want[name]) { throw new Error("package.json pins "+name+"@"+p.dependencies[name]+", Dockerfile ARG is "+want[name]); } }'; \
     npm ci --ignore-scripts --no-audit --no-fund; \
+    rm -rf /root/.npm/_logs /root/.npm/_cacache; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/cli/package.json").version')" = "$PLAYWRIGHT_CLI_VERSION"; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/mcp/package.json").version')" = "$PLAYWRIGHT_MCP_VERSION"; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/playwright/package.json").version')" = "$PLAYWRIGHT_VERSION"; \
@@ -338,12 +417,13 @@ RUN set -eux; \
     ln -sf /opt/playwright-tools/node_modules/.bin/playwright-cli /usr/local/bin/playwright-cli; \
     ln -sf /opt/playwright-tools/node_modules/.bin/playwright-mcp /usr/local/bin/playwright-mcp; \
     playwright-cli --help; \
-    playwright install --with-deps chromium; \
     mcp_core="$(node -e 'const p=require("path"); const {createRequire}=require("module"); const r=createRequire("/opt/playwright-tools/node_modules/@playwright/mcp/cli.js"); process.stdout.write(p.dirname(r.resolve("playwright-core/package.json")))')"; \
     echo "playwright-core loaded by @playwright/mcp: $mcp_core"; \
     test -f "$mcp_core/cli.js"; \
-    node "$mcp_core/cli.js" install chromium; \
-    rm -rf /var/lib/apt/lists/*
+    export MCP_PLAYWRIGHT_CORE="$mcp_core"; \
+    sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
+      sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'; \
+    rm -f /tmp/playwright-archive-server.log
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
@@ -356,7 +436,9 @@ WORKDIR /app
 # server prepares under the data directory. A custom -exec-uid needs its own entry.
 RUN groupadd --gid 10001 artex-exec \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app/data/exec-home \
-       --shell /usr/sbin/nologin artex-exec
+       --shell /usr/sbin/nologin artex-exec \
+    && chage -d 1 artex-exec \
+    && rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
 # Daemon startup script: relaunches the process after a crash and forwards SIGTERM

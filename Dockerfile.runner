@@ -26,9 +26,13 @@ RUN set -eu; \
     go version -m /out/artex-runner | grep -q "GOARCH=${TARGETARCH}"
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# Fixed locale/timezone and a non-interactive apt frontend, so no build-host
+# locale or prompt output enters the image.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 # Fixed snapshot.debian.org timestamp (2026-12-27T00:00:00Z) for every apt call; see
-# the tools stage of the main Dockerfile for the rationale. check-valid-until=no is
-# required for the archived Release files.
+# the tools stage of the main Dockerfile for the rationale. Direct packages are
+# pinned to that snapshot's versions; check-valid-until=no is required for the
+# archived Release files.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -37,8 +41,10 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+      ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 COPY --from=build /out/artex-runner /usr/local/bin/artex-runner
 # The runtime stage is built for the target platform, so its dpkg
 # architecture is the architecture the entrypoint binary must match. Check
