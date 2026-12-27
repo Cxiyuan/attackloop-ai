@@ -1,0 +1,133 @@
+# Runtime Python lock for the ARTEX image (Dockerfile runtime stage).
+#
+# Generated on 2026-12-27 from the PyPI JSON API (https://pypi.org/pypi/<name>/<version>/json),
+# one query per pinned version; every hash below is that API's sha256 digest for the
+# named artifact. No artifact was fetched to compute a digest locally.
+#
+# Target platforms: CPython 3.12 on linux/amd64 and linux/arm64 (python:3.12-slim-bookworm,
+# glibc 2.36). For each package the lock lists the source distribution and every
+# compatible manylinux wheel for those two architectures (CPython 3.12 and abi3 wheels
+# that CPython 3.12 can load), plus the universal py3-none-any or py2.py3-none-any
+# wheel when the package publishes one. musl, macOS and Windows wheels are intentionally
+# absent: the image is the only consumer. pip picks a compatible wheel; the sdist hash
+# is listed only so a source fallback is still integrity-checked.
+#
+# Install with:
+#   pip install --no-cache-dir --break-system-packages --require-hashes -r requirements-runtime.lock
+#
+# The eight direct pins are unchanged from the Dockerfile build this lock replaces
+# (requests 2.32.3, beautifulsoup4 4.12.3, lxml 5.3.0, urllib3 2.2.3, pyyaml 6.0.2,
+# jinja2 3.1.4, colorama 0.4.6, tqdm 4.67.1). The transitive closure (certifi,
+# charset-normalizer, idna, soupsieve, MarkupSafe) was floating before; it is now
+# pinned to the newest stable release at generation time that satisfies the direct
+# pins' constraints and supports CPython 3.12. Bump deliberately, with the same
+# provenance review as any other dependency change.
+
+# requests==2.32.3: 2 artifacts
+#   requests-2.32.3-py3-none-any.whl
+#   requests-2.32.3.tar.gz
+requests==2.32.3 \
+    --hash=sha256:55365417734eb18255590a9ff9eb97e9e1da868d4ccd6402399eaf68af20a760 \
+    --hash=sha256:70761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6
+
+# beautifulsoup4==4.12.3: 2 artifacts
+#   beautifulsoup4-4.12.3-py3-none-any.whl
+#   beautifulsoup4-4.12.3.tar.gz
+beautifulsoup4==4.12.3 \
+    --hash=sha256:74e3d1928edc070d21748185c46e3fb33490f22f52a3addee9aee0f4f7781051 \
+    --hash=sha256:b80878c9f40111313e55da8ba20bdba06d8fa3969fc68304167741bbf9e082ed
+
+# lxml==5.3.0: 5 artifacts
+#   lxml-5.3.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
+#   lxml-5.3.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+#   lxml-5.3.0-cp312-cp312-manylinux_2_28_aarch64.whl
+#   lxml-5.3.0-cp312-cp312-manylinux_2_28_x86_64.whl
+#   lxml-5.3.0.tar.gz
+lxml==5.3.0 \
+    --hash=sha256:3879cc6ce938ff4eb4900d901ed63555c778731a96365e53fadb36437a131a99 \
+    --hash=sha256:4e109ca30d1edec1ac60cdbe341905dc3b8f55b16855e03a54aaf59e51ec8c6f \
+    --hash=sha256:62d172f358f33a26d6b41b28c170c63886742f5b6772a42b59b4f0fa10526cb1 \
+    --hash=sha256:65ab5685d56914b9a2a34d67dd5488b83213d680b0c5d10b47f81da5a16b0b0e \
+    --hash=sha256:c24037349665434f375645fa9d1f5304800cec574d0310f618490c871fd902b3
+
+# urllib3==2.2.3: 2 artifacts
+#   urllib3-2.2.3-py3-none-any.whl
+#   urllib3-2.2.3.tar.gz
+urllib3==2.2.3 \
+    --hash=sha256:ca899ca043dcb1bafa3e262d73aa25c465bfb49e0bd9dd5d59f1d0acba2f8fac \
+    --hash=sha256:e7d814a81dad81e6caf2ec9fdedb284ecc9c73076b62654547cc64ccdcae26e9
+
+# pyyaml==6.0.2: 3 artifacts
+#   PyYAML-6.0.2-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
+#   PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+#   pyyaml-6.0.2.tar.gz
+pyyaml==6.0.2 \
+    --hash=sha256:1f71ea527786de97d1a0cc0eacd1defc0985dcf6b3f17bb77dcfc8c34bec4dc5 \
+    --hash=sha256:80bab7bfc629882493af4aa31a4cfa43a4c57c83813253626916b8c7ada83476 \
+    --hash=sha256:d584d9ec91ad65861cc08d42e834324ef890a082e591037abe114850ff7bbc3e
+
+# jinja2==3.1.4: 2 artifacts
+#   jinja2-3.1.4-py3-none-any.whl
+#   jinja2-3.1.4.tar.gz
+jinja2==3.1.4 \
+    --hash=sha256:4a3aee7acbbe7303aede8e9648d13b8bf88a429282aa6122a993f0ac800cb369 \
+    --hash=sha256:bc5dd2abb727a5319567b7a813e6a2e7318c39f4f487cfe6c89c6f9c7d25197d
+
+# colorama==0.4.6: 2 artifacts
+#   colorama-0.4.6-py2.py3-none-any.whl
+#   colorama-0.4.6.tar.gz
+colorama==0.4.6 \
+    --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+
+# tqdm==4.67.1: 2 artifacts
+#   tqdm-4.67.1-py3-none-any.whl
+#   tqdm-4.67.1.tar.gz
+tqdm==4.67.1 \
+    --hash=sha256:26445eca388f82e72884e0d580d5464cd801a3ea01e63e5601bdff9ba6a48de2 \
+    --hash=sha256:f8aef9c52c08c13a65f30ea34f4e5aac3fd1a34959879d7e59e63027286627f2
+
+# certifi==2026.11.20: 2 artifacts
+#   certifi-2026.11.20-py3-none-any.whl
+#   certifi-2026.11.20.tar.gz
+certifi==2026.11.20 \
+    --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f \
+    --hash=sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e
+
+# charset-normalizer==3.5.3: 6 artifacts
+#   charset_normalizer-3.5.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+#   charset_normalizer-3.5.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl
+#   charset_normalizer-3.5.3-cp37-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+#   charset_normalizer-3.5.3-cp37-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl
+#   charset_normalizer-3.5.3-py3-none-any.whl
+#   charset_normalizer-3.5.3.tar.gz
+charset-normalizer==3.5.3 \
+    --hash=sha256:26c6ad87bb79628954b52f8f7b9e18ab5cd9667546712ded9689fb7677e630d6 \
+    --hash=sha256:70f65dd0c2ed79ea2d9776096e9c7d25e398c2c03eb31877753598d201d91784 \
+    --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132 \
+    --hash=sha256:a250888753faa289e2997962fbb17c4960cbdb58575533ca6fceee68c224bdff \
+    --hash=sha256:d4e7ecaa25f0dae672ac783c2e5aa9054a62e011749d64ff47b887af360a3e82 \
+    --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6
+
+# idna==3.22: 2 artifacts
+#   idna-3.22-py3-none-any.whl
+#   idna-3.22.tar.gz
+idna==3.22 \
+    --hash=sha256:136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed \
+    --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
+
+# soupsieve==4.1.6: 2 artifacts
+#   soupsieve-4.1.6-py3-none-any.whl
+#   soupsieve-4.1.6.tar.gz
+soupsieve==4.1.6 \
+    --hash=sha256:7bf8e1f92ffd3fffa5ed6e6bea5522ffebb7ea54e1d50e53552f3f5973bd6290 \
+    --hash=sha256:85558f511c7d71e6695637939f3ff5997d54100abeca44df0d02903fe9368808
+
+# MarkupSafe==3.0.4: 3 artifacts
+#   markupsafe-3.0.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl
+#   markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+#   markupsafe-3.0.4.tar.gz
+MarkupSafe==3.0.4 \
+    --hash=sha256:2e9ad7dd851bf45fab9f75cbff4cb493fee9979e8d8c7c9c3ee119022518edd6 \
+    --hash=sha256:6a45c3d514f2436064db00d7fc8778d888f0236ebfed649b53d13a59e69ad51b \
+    --hash=sha256:8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581

@@ -26,11 +26,23 @@ ARG TARGETARCH
 # Dockerfile pin test checks both images carry the same platform-tools release.
 ARG ANDROID_PLATFORM_TOOLS_VERSION=37.0.3
 ARG ANDROID_PLATFORM_TOOLS_SHA256=214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /home/exec -m exec \
-    && mkdir /workspace && chown 10001:10001 /workspace \
-    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+# Fixed snapshot.debian.org timestamp (2026-12-27T00:00:00Z) for every apt call; see
+# the tools stage of the main Dockerfile for the rationale. check-valid-until=no is
+# required for the archived Release files. The rea stage inherits this sources.list,
+# so its apt-get update for procps reads the same archive state.
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates python3 curl; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /home/exec -m exec; \
+    mkdir /workspace && chown 10001:10001 /workspace; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 # Pinned platform-tools adb client, used by the REA container's adb shim. Google
 # publishes Linux platform-tools only for amd64; the shim reports it if missing.
 RUN set -eux; \
