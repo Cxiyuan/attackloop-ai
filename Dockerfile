@@ -14,14 +14,21 @@
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS web
+# Fixed locale/timezone and npm settings. The npm update check, fund and audit
+# output are not part of the image, and a fixed locale keeps generated files
+# identical across build hosts.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 # Cache mounts keep npm, Next.js and Go caches between builds, so an update
 # recompiles only what changed. They are not part of the image.
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts \
+    && rm -rf /root/.npm/_logs
 COPY web/ ./
-RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
+RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static \
+    && rm -rf /root/.npm/_logs
 
 # ------------------------------------------------------------- Go binary ---
 # Pinned to the exact Go release go.mod requires. The official image sets
@@ -29,6 +36,8 @@ RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static
 # bump this together with the go line in go.mod. The binary is CGO-free, so this
 # stage runs on the build platform and cross-compiles to $TARGETARCH without QEMU.
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+# Fixed locale/timezone for the same reason as the web stage.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -73,6 +82,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # sqlmap has no release binaries: it is a shallow clone of a pinned tag, checked
 # against the expected commit, which is the same idea.
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
+# Fixed locale/timezone and a non-interactive apt frontend: no prompt text or
+# translation is written into the image, so a rebuild renders identical files.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 ARG TARGETARCH
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
@@ -111,7 +123,8 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends \
       ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
       git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; \
@@ -179,6 +192,13 @@ RUN set -eux; \
 
 # ---------------------------------------------------------------- runtime ---
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+# Fixed locale/timezone, non-interactive apt, no Python bytecode writes and no
+# npm notifier/fund/audit output: all of it would otherwise be build-host or
+# build-day specific. PYTHONDONTWRITEBYTECODE also keeps later imports in the
+# image from creating __pycache__ inside the locked layer.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ARG TARGETARCH
 # Same fixed snapshot as the tools stage. Every direct package is pinned to the
 # version that snapshot's Packages indexes list (bookworm main/updates/security);
@@ -224,15 +244,18 @@ RUN set -eux; \
       libxcomposite1=1:0.4.5-1 libxdamage1=1:1.1.6-1 libxext6=2:1.3.4-1+b1 \
       libxfixes3=1:6.0.0-2 libxkbcommon0=1.5.0-1 libxrandr2=2:1.5.2-2+b1 \
       "$SSHPASS"; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
 # not in the file. The lock covers CPython 3.12 wheels for linux/amd64 and arm64.
 COPY requirements-runtime.lock /tmp/requirements-runtime.lock
-RUN pip install --no-cache-dir --break-system-packages --require-hashes \
+RUN pip install --no-cache-dir --no-compile --break-system-packages --require-hashes \
       -r /tmp/requirements-runtime.lock \
-    && rm -f /tmp/requirements-runtime.lock
+    && rm -f /tmp/requirements-runtime.lock \
+    && rm -rf /root/.cache/pip /tmp/pip-* \
+    && find /usr/local/lib/python3.12/site-packages -name __pycache__ -type d -prune -exec rm -rf {} +
 # Node 22 from the official nodejs.org tarball: bookworm's apt nodejs is 18,
 # Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
 # workflows. Verified against a digest pinned here rather than against the fetched
@@ -319,10 +342,12 @@ COPY scripts/release/install-bbot-modules.sh /tmp/install-bbot-modules.sh
 # the pinned apt package installed earlier in this stage.
 RUN set -eux; \
     python -m venv /opt/bbot; \
-    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
-    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/requirements-bbot-meteorjson.lock; \
     sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
     rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh; \
+    rm -rf /root/.cache/pip /tmp/pip-*; \
+    find /opt/bbot -name __pycache__ -type d -prune -exec rm -rf {} +; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
@@ -340,7 +365,9 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
     bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
     bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
-    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
+    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
+    rm -f /tmp/bbot-dry.log; \
+    rm -rf /root/.cache/bbot
 
 
 # Preinstall Playwright MCP and CLI so no network download is needed at runtime.
@@ -378,6 +405,7 @@ RUN set -eux; \
     cd /opt/playwright-tools; \
     node -e 'const p=require("/opt/playwright-tools/package.json"); const want={"@playwright/cli":process.env.PLAYWRIGHT_CLI_VERSION,"@playwright/mcp":process.env.PLAYWRIGHT_MCP_VERSION,"playwright":process.env.PLAYWRIGHT_VERSION}; for (const name of Object.keys(want)) { if (p.dependencies[name]!==want[name]) { throw new Error("package.json pins "+name+"@"+p.dependencies[name]+", Dockerfile ARG is "+want[name]); } }'; \
     npm ci --ignore-scripts --no-audit --no-fund; \
+    rm -rf /root/.npm/_logs /root/.npm/_cacache; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/cli/package.json").version')" = "$PLAYWRIGHT_CLI_VERSION"; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/mcp/package.json").version')" = "$PLAYWRIGHT_MCP_VERSION"; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/playwright/package.json").version')" = "$PLAYWRIGHT_VERSION"; \
@@ -390,7 +418,8 @@ RUN set -eux; \
     test -f "$mcp_core/cli.js"; \
     export MCP_PLAYWRIGHT_CORE="$mcp_core"; \
     sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
-      sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'
+      sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'; \
+    rm -f /tmp/playwright-archive-server.log
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
@@ -403,7 +432,9 @@ WORKDIR /app
 # server prepares under the data directory. A custom -exec-uid needs its own entry.
 RUN groupadd --gid 10001 artex-exec \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app/data/exec-home \
-       --shell /usr/sbin/nologin artex-exec
+       --shell /usr/sbin/nologin artex-exec \
+    && chage -d 1 artex-exec \
+    && rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
 # Daemon startup script: relaunches the process after a crash and forwards SIGTERM

@@ -63,6 +63,10 @@ RUN set -eu; \
     done
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# Fixed locale/timezone, a non-interactive apt frontend and no Python bytecode
+# writes: these would otherwise differ by build host and build day.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PYTHONDONTWRITEBYTECODE=1
 ARG TARGETARCH
 # Keep these version/checksum values in sync with Dockerfile.mcp-rea; the
 # Dockerfile pin test checks both images carry the same platform-tools release.
@@ -92,9 +96,12 @@ RUN set -eux; \
       iputils-ping=3:20221126-1+deb12u1 jq=1.6-2.1+deb12u3 netcat-openbsd=1.219-1 \
       nmap=7.93+dfsg1-1 openssh-client=1:9.2p1-2+deb12u10 perl=5.36.0-7+deb12u4 \
       python3=3.11.2-1+b1 procps=2:4.0.2-3 tmux=3.3a-3; \
-    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
+    chage -d 1 exec; \
+    rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-; \
     mkdir -p /workspace /home/exec /mnt/extra; \
     chown -R 10001:10001 /workspace /home/exec; \
     chown 0:0 /mnt/extra; \
@@ -118,10 +125,13 @@ RUN set -eux; \
       "pygments==2.19.1 --hash=sha256:9ea1544ad55cecf4b8242fab6dd35a93bbce657034b0611ee383099054ab6d8c" \
       "websockets==13.1 --hash=sha256:87c6e35319b46b99e168eb98472d6c7d8634ee37750d7693656dc766395df096 --hash=sha256:308e20f22c2c77f3f39caca508e765f8725020b84aa963474e18c59accbf4c02 --hash=sha256:a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f" \
       > /tmp/requirements-frida.txt; \
-    pip3 install --no-cache-dir --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
+    pip3 install --no-cache-dir --no-compile --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
     rm -f /tmp/requirements-frida.txt; \
     apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel; \
-    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    rm -rf /root/.cache/pip /tmp/pip-*; \
+    find /usr/lib/python3/dist-packages /usr/local/lib/python3.11/dist-packages -name __pycache__ -type d -prune -exec rm -rf {} +; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
     python3 -c 'import frida, frida_tools, sys; assert frida.__version__ == sys.argv[1], frida.__version__' "${FRIDA_VERSION}"; \
     frida --version; \

@@ -34,5 +34,5 @@ grep -q '^setuptools==' "$tmp" || {
     exit 1
 }
 
-"$python" -m pip install --no-cache-dir --require-hashes --no-deps -r "$tmp"
-"$python" -m pip install --no-cache-dir --require-hashes --no-build-isolation -r "$lock"
+"$python" -m pip install --no-cache-dir --no-compile --require-hashes --no-deps -r "$tmp"
+"$python" -m pip install --no-cache-dir --no-compile --require-hashes --no-build-isolation -r "$lock"
