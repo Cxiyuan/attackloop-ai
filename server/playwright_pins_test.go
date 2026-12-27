@@ -6,15 +6,54 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
 // The image installs Playwright from deploy/playwright/package-lock.json and keeps
-// the same versions in the Dockerfile ARGs, which server/playwright_pins_test.go
-// previously only checked against a minimum Chromium floor. The lock is the
-// authoritative pin now: the ARG values and the locked package versions must match
-// exactly, and the skill text must name the same versions.
+// the same versions in the Dockerfile ARGs, which this package previously only
+// checked against a minimum Chromium floor. The lock is the authoritative pin now:
+// the ARG values, the locked package versions and the nested prerelease tree must
+// match exactly, and the skill text must name the same versions.
 var playwrightPackages = []string{"@playwright/cli", "@playwright/mcp", "playwright"}
+
+// @playwright/mcp 0.0.86 and @playwright/cli 0.1.25 declare this exact
+// playwright/playwright-core prerelease. The hoisted copy at
+// node_modules/playwright-core is the playwright-core both tools resolve at
+// runtime, and the Dockerfile's second Chromium install runs that copy. Bump this
+// constant together with the two packages.
+const playwrightBundledVersion = "1.66.0-alpha-2026-11-18"
+
+// The Chrome for Testing build recorded in deploy/playwright/browser-lock.env and
+// installed by the image's two `playwright install chromium` runs.
+const playwrightChromeForTestingVersion = "159.0.8154.6"
+
+// Chromium revision 1255 is the Playwright revision that names
+// playwrightChromeForTestingVersion above.
+const playwrightChromiumRevision = "1255"
+
+type playwrightLockPackage struct {
+	Version      string            `json:"version"`
+	Dependencies map[string]string `json:"dependencies"`
+}
+
+type playwrightLock struct {
+	LockfileVersion int                              `json:"lockfileVersion"`
+	Packages        map[string]playwrightLockPackage `json:"packages"`
+}
+
+func readPlaywrightLock(t *testing.T) playwrightLock {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "deploy", "playwright", "package-lock.json"))
+	if err != nil {
+		t.Fatalf("read deploy/playwright/package-lock.json: %v", err)
+	}
+	var lock playwrightLock
+	if err := json.Unmarshal(raw, &lock); err != nil {
+		t.Fatalf("parse deploy/playwright/package-lock.json: %v", err)
+	}
+	return lock
+}
 
 func dockerfilePlaywrightPins(t *testing.T) map[string]string {
 	t.Helper()
@@ -54,20 +93,7 @@ func dockerfilePinForPackage(pins map[string]string, pkg string) string {
 // the image ship a package the lock does not pin (or vice versa).
 func TestPlaywrightPackageLockMatchesDockerfilePins(t *testing.T) {
 	pins := dockerfilePlaywrightPins(t)
-	raw, err := os.ReadFile(filepath.Join("..", "deploy", "playwright", "package-lock.json"))
-	if err != nil {
-		t.Fatalf("read deploy/playwright/package-lock.json: %v", err)
-	}
-	var lock struct {
-		LockfileVersion int `json:"lockfileVersion"`
-		Packages        map[string]struct {
-			Version      string            `json:"version"`
-			Dependencies map[string]string `json:"dependencies"`
-		} `json:"packages"`
-	}
-	if err := json.Unmarshal(raw, &lock); err != nil {
-		t.Fatalf("parse deploy/playwright/package-lock.json: %v", err)
-	}
+	lock := readPlaywrightLock(t)
 	if lock.LockfileVersion != 3 {
 		t.Fatalf("lockfileVersion = %d, want 3", lock.LockfileVersion)
 	}
@@ -87,6 +113,95 @@ func TestPlaywrightPackageLockMatchesDockerfilePins(t *testing.T) {
 		}
 		if entry.Version != want {
 			t.Errorf("package-lock %s version = %q, want %q (the Dockerfile ARG)", pkg, entry.Version, want)
+		}
+	}
+}
+
+// The nested prerelease tree is part of the browser pin: the MCP and CLI declare
+// exact playwright/playwright-core versions, the hoisted core is what they load,
+// and the second Chromium install runs it. The playwright package itself keeps its
+// own core at PLAYWRIGHT_VERSION.
+func TestPlaywrightLockPinsBundledPrerelease(t *testing.T) {
+	pins := dockerfilePlaywrightPins(t)
+	lock := readPlaywrightLock(t)
+	for _, parent := range []string{"@playwright/mcp", "@playwright/cli"} {
+		entry, ok := lock.Packages["node_modules/"+parent]
+		if !ok {
+			t.Fatalf("package-lock has no node_modules/%s entry", parent)
+		}
+		for _, dep := range []string{"playwright", "playwright-core"} {
+			if got := entry.Dependencies[dep]; got != playwrightBundledVersion {
+				t.Errorf("%s dependency %s = %q, want %q", parent, dep, got, playwrightBundledVersion)
+			}
+		}
+		nested, ok := lock.Packages["node_modules/"+parent+"/node_modules/playwright"]
+		if !ok {
+			t.Errorf("package-lock has no nested playwright under %s", parent)
+			continue
+		}
+		if nested.Version != playwrightBundledVersion {
+			t.Errorf("%s nested playwright version = %q, want %q", parent, nested.Version, playwrightBundledVersion)
+		}
+		if got := nested.Dependencies["playwright-core"]; got != playwrightBundledVersion {
+			t.Errorf("%s nested playwright depends on playwright-core %q, want %q", parent, got, playwrightBundledVersion)
+		}
+	}
+	hoisted, ok := lock.Packages["node_modules/playwright-core"]
+	if !ok {
+		t.Fatal("package-lock has no hoisted node_modules/playwright-core")
+	}
+	if hoisted.Version != playwrightBundledVersion {
+		t.Errorf("hoisted playwright-core = %q, want %q (the copy MCP and CLI resolve)", hoisted.Version, playwrightBundledVersion)
+	}
+	own, ok := lock.Packages["node_modules/playwright/node_modules/playwright-core"]
+	if !ok {
+		t.Fatal("package-lock has no nested playwright-core under the playwright package")
+	}
+	if own.Version != pins["PLAYWRIGHT_VERSION"] {
+		t.Errorf("playwright's own playwright-core = %q, want %q", own.Version, pins["PLAYWRIGHT_VERSION"])
+	}
+	rootPlaywright, ok := lock.Packages["node_modules/playwright"]
+	if !ok {
+		t.Fatal("package-lock has no node_modules/playwright entry")
+	}
+	if got := rootPlaywright.Dependencies["playwright-core"]; got != pins["PLAYWRIGHT_VERSION"] {
+		t.Errorf("playwright depends on playwright-core %q, want %q", got, pins["PLAYWRIGHT_VERSION"])
+	}
+}
+
+// deploy/playwright/browser-lock.env is the archive pin for the browser install;
+// its header and every Chrome-for-Testing/FFmpeg URL must name the versions the
+// package-lock pins.
+func TestPlaywrightBrowserLockEnvPinsChromeForTesting(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "deploy", "playwright", "browser-lock.env"))
+	if err != nil {
+		t.Fatalf("read deploy/playwright/browser-lock.env: %v", err)
+	}
+	text := string(raw)
+	for _, needle := range []string{"revision " + playwrightChromiumRevision, playwrightChromeForTestingVersion} {
+		if !strings.Contains(text, needle) {
+			t.Errorf("browser-lock.env does not record %q", needle)
+		}
+	}
+	cftPath := "builds/cft/" + playwrightChromeForTestingVersion + "/"
+	urlRe := regexp.MustCompile(`(?m)^PW_(?:CHROMIUM|HEADLESS)_(?:AMD64|ARM64)_URL=(\S+)$`)
+	urls := urlRe.FindAllStringSubmatch(text, -1)
+	if len(urls) != 4 {
+		t.Fatalf("browser-lock.env has %d chromium/headless URLs, want 4", len(urls))
+	}
+	for _, m := range urls {
+		if !strings.Contains(m[1], cftPath) {
+			t.Errorf("browser URL %q does not use Chrome for Testing %s", m[1], playwrightChromeForTestingVersion)
+		}
+	}
+	ffmpegRe := regexp.MustCompile(`(?m)^PW_FFMPEG_(?:AMD64|ARM64)_URL=(\S+)$`)
+	ffmpegs := ffmpegRe.FindAllStringSubmatch(text, -1)
+	if len(ffmpegs) != 2 {
+		t.Fatalf("browser-lock.env has %d ffmpeg URLs, want 2", len(ffmpegs))
+	}
+	for _, m := range ffmpegs {
+		if !strings.Contains(m[1], "builds/ffmpeg/1013/") {
+			t.Errorf("ffmpeg URL %q does not use FFmpeg 1013", m[1])
 		}
 	}
 }

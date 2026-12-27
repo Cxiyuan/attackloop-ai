@@ -248,13 +248,19 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
 ARG TARGETARCH
 # Same fixed snapshot as the tools stage. Every direct package is pinned to the
 # version that snapshot's Packages indexes list (bookworm main/updates/security).
-# chromium serves bbot's gowitness module; medusa and masscan are the bbot tools
-# the Debian packages provide (medusa's package includes the self-contained snmp
-# module the bbot medusa module calls); make, gcc, p7zip-full, libssl-dev and
-# openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
+# chromium serves bbot's gowitness module; masscan and medusa are the bbot tools
+# the Debian packages provide. medusa is 2.2-7+b1, older than the module's ansible
+# default (git tag 2.3), but it ships the self-contained snmp.mod and accepts the
+# VERSION/SEND_DELAY/ACCESS/TIMEOUT parameters the module uses (v1/2C); a real SNMP
+# scan is still the only end-to-end confirmation. make, gcc, p7zip-full, libssl-dev
+# and openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
 # finds nothing to install; the rest of the additions are Playwright 1.65.1's
 # Debian 12 install-deps set, so `playwright install chromium` runs without
-# --with-deps and resolves nothing at build time.
+# --with-deps and resolves nothing at build time. Build-host-specific apt trigger
+# caches are removed: /var/cache/fontconfig/* (fc-cache embeds directory mtimes).
+# /etc/ld.so.cache is kept on purpose: it is a library-name/path index with no
+# timestamps, regenerated deterministically by ldconfig from this fixed package
+# set, and removing it would only risk runtime library resolution.
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
       amd64) SSHPASS="sshpass=1.09-1+b1" ;; \
@@ -390,8 +396,10 @@ RUN set -eux; \
 # scan the same tools/cache/temp tree. /opt/bbot-deps is owned root:10001 (the
 # default executor gid); a custom -exec-gid needs that ownership adjusted.
 #
-# The wrapper also seeds /opt/bbot-deps/config/bbot.yml into the scan HOME's
-# ~/.config/bbot/bbot.yml once, so executor-run scans read the baked module
+# The wrapper also merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
+# ~/.config/bbot/bbot.yml on every invocation, replacing only the image-owned
+# modules.gowitness/medusa/legba keys and preserving the rest of the operator's
+# config, so executor-run scans and upgraded deployments read the baked module
 # config (local SecLists/retire.js data paths) instead of the upstream URLs. The
 # installed nuclei module is patched (with source-text assertions) to reuse the
 # baked pinned /opt/nuclei-templates tree rather than run an unpinned
@@ -415,6 +423,8 @@ COPY scripts/release/install-bbot-modules.sh /tmp/install-bbot-modules.sh
 COPY scripts/release/install-bbot-base.sh /tmp/install-bbot-base.sh
 COPY scripts/release/patch-bbot-modules.py /tmp/patch-bbot-modules.py
 COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
+COPY scripts/release/check-bbot-dns-disabled-modules.py /tmp/check-bbot-dns-disabled-modules.py
+COPY scripts/release/merge-bbot-config.py /opt/bbot-deps/config/merge-bbot-config.py
 # arm64: retirejs's module source still names the x86-64 Node archive for its
 # ansible path; patch it to arm64 so a future forced repair fetches the right one.
 # The build itself installs no ansible/common tool downloads; chromium comes from
@@ -442,12 +452,12 @@ RUN set -eux; \
       '# as the executor, whose HOME is a volume created at runtime, so the tools baked' \
       '# into this image must live at a fixed path every invocation shares.' \
       'export BBOT_SHARED_DEPS_DIR="${BBOT_SHARED_DEPS_DIR:-/opt/bbot-deps}"' \
-      '# Seed the image module config into this HOME once; an existing config wins.' \
-      'if [ -n "${HOME:-}" ] && [ -r /opt/bbot-deps/config/bbot.yml ]; then' \
+      '# Merge the image module config into this HOME on every call; the merger' \
+      '# replaces only modules.gowitness/medusa/legba and preserves user config.' \
+      'if [ -n "${HOME:-}" ] && [ -r /opt/bbot-deps/config/bbot.yml ] && [ -r /opt/bbot-deps/config/merge-bbot-config.py ]; then' \
       '  cfg="$HOME/.config/bbot/bbot.yml"' \
-      '  if [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then' \
-      '    mkdir -p "$HOME/.config/bbot" && cp /opt/bbot-deps/config/bbot.yml "$cfg"' \
-      '  fi' \
+      '  mkdir -p "$HOME/.config/bbot"' \
+      '  /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$cfg" || echo "warning: failed to merge the image bbot config into $cfg" >&2' \
       'fi' \
       'exec /opt/bbot/bin/bbot "$@"' > /usr/local/bin/bbot; \
     chmod 0755 /usr/local/bin/bbot; \
@@ -475,9 +485,10 @@ RUN set -eux; \
 # and @playwright/cli load - has a version and an integrity hash in the repository.
 # The versions are pinned twice (package.json and the ARGs below); the build fails if
 # they disagree, and server/playwright_pins_test.go reads the ARGs. Upgrade
-# deliberately. Each pin must bundle Chromium 157.0.8103.50 or later (the current
-# pins all bundle 159.0.8154.6, Playwright revision 1255), and the test refuses
-# older ones.
+# deliberately. The pins bundle Chromium 159.0.8154.6 (Playwright revision 1255);
+# server/playwright_pins_test.go asserts that the ARGs, the package-lock tree and
+# the Chrome-for-Testing version recorded in deploy/playwright/browser-lock.env
+# agree exactly.
 ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
 ARG PLAYWRIGHT_VERSION=1.65.1
@@ -565,8 +576,9 @@ RUN set -eux; \
 # Bake bbot's module data and config. Sources are commit-pinned raw URLs, checked
 # by byte size and SHA-256 (deploy/bbot/data-lock.env); the config points the
 # medusa/legba modules at the installed paths, and the patched retirejs module
-# reads the installed jsrepository. The wrapper seeds this config into the scan
-# HOME, so executor-run scans use the local data instead of the upstream URLs.
+# reads the installed jsrepository. The wrapper merges this config into the scan
+# HOME, so executor-run scans and upgraded deployments use the local data instead
+# of the upstream URLs.
 COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh /tmp/
 COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
 RUN set -eux; \
@@ -588,20 +600,26 @@ RUN set -eux; \
     retire_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "retirejs.py"))')"; \
     grep -q '/opt/bbot-deps/data/retire/jsrepository-v4.json' "$retire_py"; \
     grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml; \
-    for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done
+    for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done; \
+    head -n 1 /opt/bbot-deps/config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
+    test -r /opt/bbot-deps/config/merge-bbot-config.py
 
 # Strict dry-run of the bbot-recon modules. The run itself must exit 0; the checker
 # fails on Setup soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on
 # any requested module missing from the ### MODULES ENABLED ### table. HOME is a
-# throwaway dir so bbot's ~/.bbot and the wrapper-seeded config never touch /root;
+# throwaway dir so bbot's ~/.bbot and the wrapper-merged config never touch /root.
 # DNS is disabled in that throwaway config because a dry-run never resolves the
-# target and the offline RUN must not depend on a resolver.
+# target and the offline RUN must not depend on a resolver. portscan is therefore
+# not in the list: it watches DNS_NAME and bbot 3.1.0's preset.bake() rejects that
+# combination with dns.disable (the masscan binary itself is asserted by the
+# command -v checks). check-bbot-dns-disabled-modules.py enforces this invariant.
 RUN set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    cp /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules"; \
     printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
@@ -613,19 +631,23 @@ RUN set -eux; \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 
-# Same dry-run with no network at all. This is the proof that the medusa/retirejs/
-# legba data paths and the nuclei template reuse need no downloads; a non-zero
+# Same dry-run with no network at all. This is the proof that the medusa and
+# retirejs setups and the nuclei template reuse need no downloads; a non-zero
 # exit, a setup failure, an error record, or a missing module fails the build.
+# legba is in the list, but its wordlists are read when a scan constructs a
+# command (construct_command/handle_event), not in setup: the baked paths are
+# asserted by the data RUN instead of by this dry-run.
 RUN --network=none set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    cp /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules"; \
     printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
-    rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py; \
+    rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py /tmp/check-bbot-dns-disabled-modules.py; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
            /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \

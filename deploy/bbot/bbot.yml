@@ -1,8 +1,14 @@
+# artex-bbot-config-v2
 # Module configuration baked into the ARTEX image.
 #
-# The bbot wrapper (/usr/local/bin/bbot) copies this file to
-# $HOME/.config/bbot/bbot.yml on first use when no config exists there, so scans
-# run by the executor (HOME=/app/data/exec-home) read it too, not only root.
+# The bbot wrapper (/usr/local/bin/bbot) runs scripts/release/merge-bbot-config.py
+# against $HOME/.config/bbot/bbot.yml on every invocation. The merger replaces
+# only the gowitness/medusa/legba module entries below (the keys this image owns)
+# and preserves the rest of the operator's config, backing up the old file once.
+# The merge rewrites the file from its YAML values, so comments in an existing
+# config are not kept; bbot.yml.artex-backup holds the original bytes.
+# This covers executor-run scans (HOME=/app/data/exec-home), not only root, and
+# updates existing deployments instead of only seeding a missing file.
 # The referenced data files are installed by deploy/bbot/fetch-data.sh under
 # /opt/bbot-deps/data and are world-readable.
 #
