@@ -398,8 +398,16 @@ RUN set -eux; \
 # at a directory the executor can write. /opt/bbot-deps is owned root:10001 (the
 # default executor gid); a custom -exec-gid needs that ownership adjusted.
 #
+# The image-owned inputs of that wrapper (bbot.yml, merge-bbot-config.py and the
+# generated bbot-cli-options.txt) live in /opt/bbot-config, which is root:root 0755:
+# /opt/bbot-deps has to stay group-writable for cache/temp/tools, so a config file
+# there could be replaced by the executor, and replacing the option table or the
+# merger would talk the wrapper out of every check it makes (an option table without
+# --install-all-deps, for example, lets --in through as an unknown option that
+# argparse then resolves). The data RUN asserts the modes below.
+#
 # The wrapper (scripts/release/bbot-wrapper.sh, installed as /usr/local/bin/bbot)
-# deep-merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
+# deep-merges /opt/bbot-config/bbot.yml into the scan HOME's
 # ~/.config/bbot/bbot.yml on every invocation: the image-owned keys under
 # modules.gowitness/medusa/legba plus the image's top-level `deps` key, with the rest
 # of the operator's config preserved, so executor-run scans and upgraded deployments
@@ -409,7 +417,7 @@ RUN set -eux; \
 # `deps.behavior=disable` as the last config value (bbot's installer runs
 # install_core_deps() before it looks at deps.behavior, so the flags themselves must
 # never reach it). It classifies every argument against
-# /opt/bbot-deps/config/bbot-cli-options.txt, the exact option table generated below
+# /opt/bbot-config/bbot-cli-options.txt, the exact option table generated below
 # by scripts/release/bbot-cli-options.py, and refuses any spelling argparse would
 # resolve invisibly (--in, --force-, --confi, -vc) instead of passing it on. The
 # installed nuclei module is
@@ -442,7 +450,7 @@ COPY scripts/release/install-bbot-base.sh /tmp/install-bbot-base.sh
 COPY scripts/release/patch-bbot-modules.py /tmp/patch-bbot-modules.py
 COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
 COPY scripts/release/check-bbot-dns-disabled-modules.py /tmp/check-bbot-dns-disabled-modules.py
-COPY scripts/release/merge-bbot-config.py /opt/bbot-deps/config/merge-bbot-config.py
+COPY scripts/release/merge-bbot-config.py /opt/bbot-config/merge-bbot-config.py
 COPY scripts/release/bbot-wrapper.sh /usr/local/bin/bbot
 COPY scripts/release/bbot-cli-options.py /tmp/bbot-cli-options.py
 # arm64: retirejs's module source still names the x86-64 Node archive for its
@@ -466,13 +474,17 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
-    /opt/bbot/bin/python /tmp/bbot-cli-options.py > /opt/bbot-deps/config/bbot-cli-options.txt; \
+    install -d -o 0 -g 0 -m 0755 /opt/bbot-config; \
+    /opt/bbot/bin/python /tmp/bbot-cli-options.py > /opt/bbot-config/bbot-cli-options.txt; \
     rm -f /tmp/bbot-cli-options.py; \
-    chmod 0644 /opt/bbot-deps/config/bbot-cli-options.txt; \
-    test -s /opt/bbot-deps/config/bbot-cli-options.txt; \
-    grep -Fxq -- '--config' /opt/bbot-deps/config/bbot-cli-options.txt; \
-    grep -Fxq -- '--no-deps' /opt/bbot-deps/config/bbot-cli-options.txt; \
-    grep -Fxq -- '--install-all-deps' /opt/bbot-deps/config/bbot-cli-options.txt; \
+    chmod 0644 /opt/bbot-config/bbot-cli-options.txt; \
+    test -s /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '--config' /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '--no-deps' /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '--install-all-deps' /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '--no-color' /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '-om' /opt/bbot-config/bbot-cli-options.txt; \
+    grep -Fxq -- '-n' /opt/bbot-config/bbot-cli-options.txt; \
     chmod 0755 /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
@@ -594,9 +606,10 @@ RUN set -eux; \
 COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh deploy/bbot/dry-run-overrides.yml /tmp/
 COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
 RUN set -eux; \
-    install -d -o 0 -g 10001 -m 0755 /opt/bbot-deps/data /opt/bbot-deps/config; \
+    install -d -o 0 -g 10001 -m 0755 /opt/bbot-deps/data; \
+    install -d -o 0 -g 0 -m 0755 /opt/bbot-config; \
     sh /tmp/fetch-data.sh /tmp/data-lock.env /opt/bbot-deps/data; \
-    install -o 0 -g 10001 -m 0644 /tmp/bbot-modules.yml /opt/bbot-deps/config/bbot.yml; \
+    install -o 0 -g 0 -m 0644 /tmp/bbot-modules.yml /opt/bbot-config/bbot.yml; \
     rm -f /tmp/data-lock.env /tmp/fetch-data.sh /tmp/bbot-modules.yml; \
     test -s /opt/bbot-deps/data/seclists/snmp-communities.txt; \
     test -s /opt/bbot-deps/data/seclists/ssh-betterdefaultpasslist.txt; \
@@ -607,15 +620,20 @@ RUN set -eux; \
     test -s /opt/bbot-deps/data/seclists/mysql-betterdefaultpasslist.txt; \
     test -s /opt/bbot-deps/data/seclists/postgres-betterdefaultpasslist.txt; \
     test -s /opt/bbot-deps/data/retire/jsrepository-v4.json; \
-    /opt/bbot/bin/python -c 'import yaml; yaml.safe_load(open("/opt/bbot-deps/config/bbot.yml"))'; \
+    /opt/bbot/bin/python -c 'import yaml; yaml.safe_load(open("/opt/bbot-config/bbot.yml"))'; \
     /opt/bbot/bin/python -c 'import json; assert json.load(open("/opt/bbot-deps/data/retire/jsrepository-v4.json"))'; \
     retire_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "retirejs.py"))')"; \
     grep -q '/opt/bbot-deps/data/retire/jsrepository-v4.json' "$retire_py"; \
-    grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml; \
-    for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done; \
-    head -n 1 /opt/bbot-deps/config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
-    test -r /opt/bbot-deps/config/merge-bbot-config.py; \
-    test -s /opt/bbot-deps/config/bbot-cli-options.txt; \
+    grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-config/bbot.yml; \
+    for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-config/bbot.yml; done; \
+    head -n 1 /opt/bbot-config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
+    test -r /opt/bbot-config/merge-bbot-config.py; \
+    test -s /opt/bbot-config/bbot-cli-options.txt; \
+    test "$(stat -c '%u:%g:%a' /opt/bbot-config)" = "0:0:755"; \
+    test "$(stat -c '%u:%g:%a' /opt/bbot-config/bbot.yml)" = "0:0:644"; \
+    test "$(stat -c '%u:%g:%a' /opt/bbot-config/bbot-cli-options.txt)" = "0:0:644"; \
+    test "$(stat -c '%u:%g:%a' /opt/bbot-config/merge-bbot-config.py)" = "0:0:755"; \
+    test ! -e /opt/bbot-deps/config; \
     /opt/bbot/bin/python -c 'import yaml; d = yaml.safe_load(open("/tmp/dry-run-overrides.yml")); assert d["dns"]["disable"] is True, d; assert d["speculate"] is False, d; assert d["dnsresolve"] is False, d'; \
     config_home=/tmp/bbot-config-check; \
     rm -rf "$config_home"; \
@@ -659,7 +677,7 @@ RUN set -eux; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
+    /opt/bbot/bin/python /opt/bbot-config/merge-bbot-config.py /opt/bbot-config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
     /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
@@ -682,7 +700,7 @@ RUN --network=none set -eux; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
+    /opt/bbot/bin/python /opt/bbot-config/merge-bbot-config.py /opt/bbot-config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
     /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
