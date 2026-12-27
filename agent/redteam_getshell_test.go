@@ -2174,7 +2174,7 @@ func TestRedteamFootholdFactForSessionReportsAQueryFailure(t *testing.T) {
 	t.Cleanup(func() {
 		fresh := testDB(t)
 		if err := fresh.DeleteTask(task.ID); err != nil {
-			t.Errorf("cleanup: delete task %s: %v", task.ID, err)
+			t.Errorf("cleanup: delete task %d: %v", task.ID, err)
 		}
 		if err := fresh.Close(); err != nil {
 			t.Errorf("cleanup: close the fresh handle: %v", err)
