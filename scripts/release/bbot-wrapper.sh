@@ -38,9 +38,12 @@ set -f
 BBOT_SHARED_DEPS_DIR=/opt/bbot-deps
 export BBOT_SHARED_DEPS_DIR
 
-image_config=/opt/bbot-deps/config/bbot.yml
-merge_script=/opt/bbot-deps/config/merge-bbot-config.py
-options_file=/opt/bbot-deps/config/bbot-cli-options.txt
+# Image-owned files live in a root-owned 0755 directory, not under the
+# executor-writable /opt/bbot-deps: if the executor could replace the merged config,
+# the merger or the option table, it could talk the wrapper out of every check below.
+image_config=/opt/bbot-config/bbot.yml
+merge_script=/opt/bbot-config/merge-bbot-config.py
+options_file=/opt/bbot-config/bbot-cli-options.txt
 bbot_python=/opt/bbot/bin/python
 
 # bbot reads BBOT_TESTING (it switches the DNS helper into its test-mocking mode
@@ -183,6 +186,21 @@ while [ "$i" -lt "$argc" ]; do
     # would do the same through bbot's own parsing.
     if [ -z "$value" ]; then
       refuse "refusing an empty config value: bbot's config parser rejects it, and the wrapper re-emits config values one per argument"
+    fi
+    # A value that starts with '-' is not a config value to argparse: it becomes an
+    # option. --config=--in / -c--in would therefore inject --install-all-deps and
+    # push the forced deps.behavior=disable out of the argument list.
+    case "$value" in
+      -*)
+        refuse "refusing config value $value: it starts with '-', so bbot's argparse would read it as an option instead of a config value (--config=--in is --install-all-deps)"
+        ;;
+    esac
+    # bbot strips the key, so a leading or trailing space would let
+    # `-c ' deps.behavior=force_install'` past the deps.* check below. Refuse the
+    # whitespace instead of guessing which key it sets.
+    trimmed=$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ "$trimmed" != "$value" ]; then
+      refuse "refusing config value '$value' with leading or trailing whitespace: bbot strips it, so the wrapper cannot tell which option it sets"
     fi
     case "$value" in
       *'

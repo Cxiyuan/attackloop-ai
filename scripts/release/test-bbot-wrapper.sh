@@ -12,9 +12,11 @@
 #    abbreviations (--confi), combined short options (-vc) and unknown options are
 #    refused with exit 2 and bbot is not run;
 #  - config values survive in order in one group, and values that could inject argv
-#    (newline, control characters, empty) are refused;
+#    are refused: leading '-', leading/trailing whitespace, newline, control
+#    characters and empty values;
 #  - HOME unset/empty/unwritable, a missing option table, a missing image config, a
 #    failed merge and a symlinked user config all exit 1 and never run bbot;
+#  - the image-owned directory is only read, never written, so it can stay root-owned;
 #  - BBOT_TESTING, BBOT_TEST_CONFIG_DIR and an inherited BBOT_SHARED_DEPS_DIR never
 #    reach bbot.
 #
@@ -22,6 +24,7 @@
 #
 #   PYTHON=/opt/bbot/bin/python sh scripts/release/test-bbot-wrapper.sh
 #   PYTHON=python sh scripts/release/test-bbot-wrapper.sh
+#   BBOT_CLI_OPTIONS_FILE=/path/to/bbot-cli-options.txt sh scripts/release/test-bbot-wrapper.sh
 set -u
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -52,68 +55,60 @@ fail() {
 # scripts/release/bbot-cli-options.py (bbot-cli-options.txt). This is that table as
 # extracted from bbot 2.8.4 by that script; it only has to contain the options the
 # test exercises plus the real ones the image passes.
-mkdir -p "$tmp/deps/config" "$tmp/bin"
-cat > "$tmp/deps/config/bbot-cli-options.txt" <<'OPTIONS'
---allow-deadly
---blacklist
---brief
---config
---custom-cookies
---custom-headers
---debug
---dry-run
---event-types
---exclude-cdn
---exclude-modules
---fast-mode
---flags
---force
---force-deps
---help
---ignore-failed-deps
---install-all-deps
---json
---modules
---name
---no-deps
---output-dir
---preset
---proxy
---require-flags
---retry-deps
---silent
---strict-scope
---targets
---user-agent
---verbose
---version
---whitelist
---yes
--C
--H
--b
--c
--cy
--d
--ec
--f
--h
--j
--l
--lp
--m
--n
--o
--p
--rf
--s
--t
--v
--w
--y
-OPTIONS
-cp "$image_config_src" "$tmp/deps/config/bbot.yml"
-cp "$merge_src" "$tmp/deps/config/merge-bbot-config.py"
+# The wrapper classifies arguments against the table the image generates with
+# scripts/release/bbot-cli-options.py, so the test generates it too, from a
+# synthetic bbot package that declares the CLI the image uses (including --no-color,
+# -om, -n and -y, which bbot 2.8.4 did not have). BBOT_CLI_OPTIONS_FILE can point the
+# test at a table generated from the real image bbot instead.
+mkdir -p "$tmp/config" "$tmp/deps" "$tmp/bin"
+if [ -n "${BBOT_CLI_OPTIONS_FILE:-}" ]; then
+  cp "$BBOT_CLI_OPTIONS_FILE" "$tmp/config/bbot-cli-options.txt"
+else
+  fake="$tmp/fake-bbot"
+  mkdir -p "$fake/bbot/scanner/preset"
+  printf '__version__ = "3.1.0"\n' > "$fake/bbot/__init__.py"
+  printf '' > "$fake/bbot/scanner/__init__.py"
+  printf '' > "$fake/bbot/scanner/preset/__init__.py"
+  cat > "$fake/bbot/scanner/preset/args.py" <<'ARGS_PY'
+def create_parser():
+    p = argparse.ArgumentParser()
+    presets = p.add_argument_group(title="Presets")
+    presets.add_argument("-p", "--preset", nargs="*", default=[])
+    presets.add_argument("-c", "--config", nargs="*", default=[])
+    deps = p.add_argument_group(title="Module dependencies")
+    g2 = deps.add_mutually_exclusive_group()
+    g2.add_argument("--no-deps", action="store_true")
+    g2.add_argument("--force-deps", action="store_true")
+    g2.add_argument("--retry-deps", action="store_true")
+    g2.add_argument("--ignore-failed-deps", action="store_true")
+    g2.add_argument("--install-all-deps", action="store_true")
+    p.add_argument("-m", "--modules", nargs="+", default=[])
+    p.add_argument("-t", "--targets", nargs="+", default=[])
+    p.add_argument("-n", "--name")
+    p.add_argument("-y", "--yes", action="store_true")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("-om", "--output-modules", nargs="*", default=[])
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--exclude-cdn", "-ec", action="store_true")
+    p.add_argument("--custom-yara-rules", "-cy", action="store_true")
+    return p
+ARGS_PY
+  if ! PYTHONPATH="$fake" "$python" "$here/bbot-cli-options.py" > "$tmp/config/bbot-cli-options.txt"; then
+    echo "FAIL: bbot-cli-options.py could not generate the option table" >&2
+    exit 1
+  fi
+fi
+for option in --config -c --no-deps --install-all-deps --force-deps --retry-deps \
+              --no-color -om -n -v -y -t -m; do
+  if ! grep -Fxq -- "$option" "$tmp/config/bbot-cli-options.txt"; then
+    echo "FAIL: the option table used by this test is missing $option" >&2
+    exit 1
+  fi
+done
+cp "$image_config_src" "$tmp/config/bbot.yml"
+cp "$merge_src" "$tmp/config/merge-bbot-config.py"
 cat > "$tmp/bin/bbot" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$@" > "$BBOT_STUB_ARGS"
@@ -126,6 +121,7 @@ echo "bbot-stub: $*"
 STUB
 chmod 0755 "$tmp/bin/bbot"
 sed -e "s|/opt/bbot-deps|$tmp/deps|g" \
+    -e "s|/opt/bbot-config|$tmp/config|g" \
     -e "s|/opt/bbot/bin/python|$python|g" \
     -e "s|exec /opt/bbot/bin/bbot|exec $tmp/bin/bbot|g" \
     "$wrapper_src" > "$tmp/wrapper.sh"
@@ -256,6 +252,22 @@ expect_refused "-c deps" -t example.com -c deps
 expect_refused "-c modules.a.b=1 deps.behavior=force_install" \
   -t example.com -c modules.a.b=1 deps.behavior=force_install
 
+# 7b. A config value that starts with '-' would be read as an option by argparse:
+#     --config=--in is --install-all-deps, and that pushes the forced
+#     deps.behavior=disable out of the argument list.
+expect_refused "--config=--in" -t example.com --config=--in
+expect_refused "-c--in" -t example.com -c--in
+expect_refused "--config=--install-all-deps" -t example.com --config=--install-all-deps
+expect_refused "--config=--name" -t example.com --config=--name
+expect_refused "--config=--" -t example.com --config=--
+
+# 7c. Leading or trailing whitespace is refused: bbot strips it, so
+#     `-c ' deps.behavior=force_install'` would otherwise slip past the deps.* check.
+expect_refused "leading-space deps key" -t example.com -c ' deps.behavior=force_install'
+expect_refused "tab-prefixed deps key" -t example.com --config '	deps.behavior=force_install'
+expect_refused "leading-space module key" -t example.com --config ' modules.a.b=1'
+expect_refused "trailing-space config value" -t example.com -c 'modules.a.b=1 '
+
 # 8. Config values that could inject argv are refused (B2): the wrapper re-emits
 #    them one per argument, so a newline would become extra bbot flags.
 newline_value=$(printf 'modules.foo=x\n--in\n--name')
@@ -347,8 +359,8 @@ fi
 
 # 14. A missing or empty option table is fail-closed: the wrapper cannot classify
 #     the command line without it.
-cp "$tmp/deps/config/bbot-cli-options.txt" "$tmp/options.bak"
-rm -f "$tmp/deps/config/bbot-cli-options.txt"
+cp "$tmp/config/bbot-cli-options.txt" "$tmp/options.bak"
+rm -f "$tmp/config/bbot-cli-options.txt"
 rm -f "$args"
 HOME="$home" "$tmp/wrapper.sh" -t example.com >"$tmp/out" 2>"$tmp/err"
 status=$?
@@ -361,18 +373,18 @@ fi
 if ! grep -q "option table" "$tmp/err"; then
   fail "missing option table did not print an error ($(cat "$tmp/err"))"
 fi
-: > "$tmp/deps/config/bbot-cli-options.txt"
+: > "$tmp/config/bbot-cli-options.txt"
 HOME="$home" "$tmp/wrapper.sh" -t example.com >"$tmp/out" 2>"$tmp/err"
 status=$?
 if [ "$status" -ne 1 ] || [ -f "$args" ]; then
   fail "empty option table was not fail-closed (exit $status)"
 fi
-cp "$tmp/options.bak" "$tmp/deps/config/bbot-cli-options.txt"
+cp "$tmp/options.bak" "$tmp/config/bbot-cli-options.txt"
 
 # 15. Missing image config: fail closed, bbot never runs, no config is written.
 home_missing="$tmp/home-missing"
 mkdir -p "$home_missing"
-mv "$tmp/deps/config/bbot.yml" "$tmp/deps/config/bbot.yml.hidden"
+mv "$tmp/config/bbot.yml" "$tmp/config/bbot.yml.hidden"
 rm -f "$args"
 HOME="$home_missing" "$tmp/wrapper.sh" -t example.com >"$tmp/out" 2>"$tmp/err"
 status=$?
@@ -388,11 +400,11 @@ fi
 if [ -e "$home_missing/.config/bbot/bbot.yml" ]; then
   fail "a config was written although the image config was missing"
 fi
-mv "$tmp/deps/config/bbot.yml.hidden" "$tmp/deps/config/bbot.yml"
+mv "$tmp/config/bbot.yml.hidden" "$tmp/config/bbot.yml"
 
 # 16. Merge failure (untagged image config): fail closed, bbot never runs.
-cp "$tmp/deps/config/bbot.yml" "$tmp/deps/config/bbot.yml.good"
-grep -v '^# artex-bbot-config-v2$' "$tmp/deps/config/bbot.yml.good" > "$tmp/deps/config/bbot.yml"
+cp "$tmp/config/bbot.yml" "$tmp/config/bbot.yml.good"
+grep -v '^# artex-bbot-config-v2$' "$tmp/config/bbot.yml.good" > "$tmp/config/bbot.yml"
 rm -f "$args"
 HOME="$home" "$tmp/wrapper.sh" -t example.com >"$tmp/out" 2>"$tmp/err"
 status=$?
@@ -405,7 +417,7 @@ fi
 if ! grep -q "failed to merge" "$tmp/err"; then
   fail "failed merge did not print an error ($(cat "$tmp/err"))"
 fi
-mv "$tmp/deps/config/bbot.yml.good" "$tmp/deps/config/bbot.yml"
+mv "$tmp/config/bbot.yml.good" "$tmp/config/bbot.yml"
 
 # 17. Symlinked user config: refused, bbot never runs.
 home_link="$tmp/home-symlink"
@@ -474,6 +486,28 @@ fi
 if [ -e "$tmp/elsewhere" ]; then
   fail "a config directory was created at BBOT_TEST_CONFIG_DIR"
 fi
+
+# 20. The image-owned directory is root-owned and read-only for the executor, so the
+#     wrapper must only read it: the merged config is written under $HOME.
+if [ "$(id -u)" != "0" ]; then
+  chmod 0555 "$tmp/config"
+  run_wrapper "$home" -t example.com >"$tmp/out" 2>"$tmp/err"
+  status=$?
+  chmod 0755 "$tmp/config"
+  if [ "$status" -ne 0 ]; then
+    fail "a read-only image config directory broke the wrapper (exit $status: $(cat "$tmp/err"))"
+  fi
+  expect_tail "read-only image config directory"
+fi
+
+# 21. A tampered table is fail-closed too: with --install-all-deps removed from the
+#     table the flag is unknown, so it is refused instead of reaching bbot (which is
+#     why the table lives in a root-owned directory in the first place).
+cp "$tmp/config/bbot-cli-options.txt" "$tmp/options.tamper.bak"
+grep -vx -- '--install-all-deps' "$tmp/config/bbot-cli-options.txt" > "$tmp/options.tampered"
+cp "$tmp/options.tampered" "$tmp/config/bbot-cli-options.txt"
+expect_refused "tampered table --install-all-deps" -t example.com --install-all-deps
+cp "$tmp/options.tamper.bak" "$tmp/config/bbot-cli-options.txt"
 
 if [ "$failures" -ne 0 ]; then
   echo "bbot-wrapper tests: $failures FAILED" >&2

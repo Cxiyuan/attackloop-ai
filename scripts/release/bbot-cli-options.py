@@ -8,21 +8,23 @@ through. For a shell script that is only safe with the *exact* option names:
 - bbot's argparse accepts unambiguous abbreviations, so `--in` is
   `--install-all-deps`, `--confi` is `--config` and `--force-` is `--force-deps`.
   A wrapper that compares literal strings misses those spellings, and the ones it
-  misses can re-enable the dependency installer.
+  misses can reach the dependency installer.
 - combined short options (`-vc`) and multi-character short options (`-cy`, `-ec`)
   cannot be told apart without the short-option table.
 
 So the wrapper refuses every non-exact spelling and this script generates the
-table it needs from the sources that is actually installed in the image. It parses
-the AST of bbot's own files instead of importing them, so it cannot run module
-code, and it collects add_argument() option strings from every file that has one
-(over-collecting a name only makes the wrapper accept a real option; the exact
-names are what matter). argparse's built-in -h/--help are added explicitly because
-they never appear in an add_argument call.
+table it needs from the sources installed in the image. Only bbot's main parser
+(`bbot/scanner/preset/args.py`, where `create_parser()` declares the CLI) is read:
+other files in the package call `add_argument()` for their own tools (for example
+`bbot/scripts/` benchmarks), and collecting those would put options in the table
+that bbot's CLI does not accept. argparse's built-in -h/--help are added because no
+`add_argument()` call declares them.
 
-Run with the bbot venv interpreter:
+Any source that does not parse is fatal: a silently skipped file could leave an
+option out of the table, and the wrapper would then refuse a real option (or worse,
+misclassify one). Run with the bbot venv interpreter:
 
-    /opt/bbot/bin/python bbot-cli-options.py > /opt/bbot-deps/config/bbot-cli-options.txt
+    /opt/bbot/bin/python bbot-cli-options.py > /opt/bbot-config/bbot-cli-options.txt
 """
 
 import ast
@@ -30,21 +32,35 @@ import importlib.util
 import pathlib
 import sys
 
-# The wrapper's logic depends on these; if the extraction misses one, the table is
-# wrong and the build must stop rather than ship a wrapper that cannot classify it.
+# The file that declares bbot's CLI parser, relative to the bbot package.
+PARSER_SOURCES = (pathlib.Path("scanner") / "preset" / "args.py",)
+
+# argparse adds these itself, so they are not in any add_argument() call.
+BUILTIN = ("-h", "--help")
+
+# Options the image itself passes or that the wrapper classifies. If one of them is
+# missing, the extraction is wrong or this bbot version changed its CLI, and the
+# build must stop instead of shipping a wrapper that cannot classify it. --no-color
+# is in this list because both strict dry-runs pass it.
 REQUIRED = (
     "-c",
     "--config",
-    "--modules",
+    "-t",
     "--targets",
+    "-m",
+    "--modules",
+    "-v",
+    "--no-color",
+    "--dry-run",
     "--no-deps",
     "--force-deps",
     "--retry-deps",
     "--ignore-failed-deps",
     "--install-all-deps",
+    "-y",
+    "--name",
+    "-om",
 )
-# argparse adds these itself, so they are not in any add_argument() call.
-BUILTIN = ("-h", "--help")
 
 
 def fail(message: str) -> "NoReturn":
@@ -77,27 +93,27 @@ def option_strings(tree: ast.AST) -> set:
 def main() -> int:
     root = bbot_package_dir()
     options = set(BUILTIN)
-    files = 0
-    for path in sorted(root.rglob("*.py")):
+    for relative in PARSER_SOURCES:
+        path = root / relative
+        if not path.is_file():
+            fail(f"bbot's CLI parser {path} is missing; the wrapper cannot build an option table")
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
             fail(f"cannot read {path}: {exc}")
-        if "add_argument" not in text:
-            continue
-        files += 1
         try:
             tree = ast.parse(text, filename=str(path))
-        except SyntaxError:
-            continue
-        options.update(option_strings(tree))
-    if files == 0:
-        fail(f"no add_argument() call found under {root}; the option table would be empty")
+        except SyntaxError as exc:
+            fail(f"cannot parse {path}: {exc}")
+        found = option_strings(tree)
+        if not found:
+            fail(f"no add_argument() option string found in {path}")
+        options.update(found)
     missing = [option for option in REQUIRED if option not in options]
     if missing:
         fail(
-            "the installed bbot does not declare these options, so the wrapper cannot "
-            f"classify them: {', '.join(missing)}"
+            "the installed bbot's main parser does not declare these options, so the "
+            "wrapper cannot classify them: " + ", ".join(missing)
         )
     print("\n".join(sorted(options)))
     return 0

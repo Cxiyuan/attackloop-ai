@@ -50,6 +50,11 @@ IMAGE_CONFIG = ROOT / "deploy" / "bbot" / "bbot.yml"
 OVERRIDES = ROOT / "deploy" / "bbot" / "dry-run-overrides.yml"
 MODULES = "wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei"
 
+# The metadata below mirrors the real bbot 2.8.4 sources (read with ast from
+# bbot/defaults.yml and bbot/modules/**/*.py) so a verdict here means the same thing
+# as the verdict in the image: sslcert/fingerprintx watch OPEN_TCP_PORT, medusa and
+# legba watch PROTOCOL, retirejs watches URL_UNVERIFIED, portscan and speculate are
+# the DNS_NAME consumers, dnsresolve/cloudcheck watch "*".
 DEFAULTS = """\
 home: ~/.bbot
 dns:
