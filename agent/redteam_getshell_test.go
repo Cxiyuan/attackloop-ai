@@ -2189,8 +2189,9 @@ func TestRedteamFootholdFactForSessionReportsAQueryFailure(t *testing.T) {
 
 // The retire fallback must keep the record it is about to record: an AddNode whose COMMIT
 // was uncertain can return an error and still have written the closing fact, so dismissing
-// every live fact would leave the open-time "active" one as the newest and the overview
-// would go back to reporting a session that no longer exists.
+// every live fact would erase the one record that matches the session row. The overview's
+// state comes from the row, so what this protects is the fact ledger's own consistency —
+// a fact must not keep describing a session as active after it closed.
 func TestRedteamRetireStaleFootholdFactsKeepsTheRecordedState(t *testing.T) {
 	store := guardTaskStore(t)
 	const sessionID int64 = 909

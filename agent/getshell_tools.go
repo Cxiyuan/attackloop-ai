@@ -311,8 +311,10 @@ func (st *redteamSettler) writeClosingFacts(ctx context.Context, sess *db.Redtea
 		// closing record landed anyway before writing a second one; only then retry, and
 		// only once. When the check itself fails the record is uncertain: a retry could
 		// write a duplicate, so none is attempted and the operator is told. Finally
-		// correct the record: a live "active" foothold fact for a closed session would
-		// make redteamFootholdOverview believe it still exists.
+		// retire the older foothold facts so the ledger does not contradict the session
+		// row: the overview reads its state from redteam_sessions, but a fact still
+		// labelled "active" for a closed session would misdescribe the verification that
+		// happened, and the ledger has to stay truthful on its own terms.
 		written, checkErr := st.footholdFactForSession(sess.ID, out.State)
 		switch {
 		case checkErr != nil:
@@ -946,14 +948,17 @@ func (st *redteamSettler) footholdFactForSession(sessionID int64, state string) 
 }
 
 // retireStaleFootholdFacts dismisses the live foothold facts of one session except the
-// record that already states keepState. It is the fallback when the closing record
-// cannot be written: nothing may keep claiming that a closed session still holds a
-// foothold. The closing state itself is kept because an AddNode whose COMMIT was
-// uncertain can report an error and still have written the fact; dismissing that
-// record would leave the open-time "active" fact as the newest one, and the overview
-// would report the stale shape the closing record was written to correct. An empty
-// keepState keeps nothing, so the fallback stays a full retire if a caller ever omits
-// it.
+// record that already states keepState. It runs when the closing record cannot be
+// confirmed written, and it exists for the fact ledger, not for the planner: the
+// overview reads its state from redteam_sessions, so it is already correct either way.
+// What the retire keeps honest is the ledger itself — a fact still labelled "active"
+// for a session that closed would misdescribe the verification that happened, and
+// readers that consult facts directly would see a contradiction with the session row.
+//
+// The closing state is kept because an AddNode whose COMMIT was uncertain can report an
+// error and still have written the fact: dismissing it would erase the one record that
+// matches the row. An empty keepState retires every live fact of the session; it is a
+// defensive branch only, since the single call site always passes the settlement state.
 func (st *redteamSettler) retireStaleFootholdFacts(sessionID int64, keepState string) (int, error) {
 	if st.store == nil {
 		return 0, errors.New("the exploration graph is unavailable")
