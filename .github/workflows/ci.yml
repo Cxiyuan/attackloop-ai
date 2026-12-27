@@ -361,7 +361,25 @@ jobs:
 
       - name: Regression test the bbot config merger
         # Exercises the upgrade path the image relies on: marker, image-owned
-        # modules only, backup of the original file, byte-for-byte idempotency and
-        # replacement of an unparseable config. No Docker build; the script only
-        # rewrites temp files.
+        # modules only, backup of the original file, byte-for-byte idempotency,
+        # deep-merged operator sub-keys and replacement of an unparseable config.
+        # No Docker build; the script only rewrites temp files.
         run: python scripts/release/test-merge-bbot-config.py
+
+      - name: Regression test the DNS-disabled dry-run checker
+        # The checker fails the image build before bbot runs, so the checker
+        # itself needs a test that does not need the image. It builds a synthetic
+        # bbot package (defaults.yml plus module watched_events, including a
+        # subpackage and a suite) and asserts both verdicts: the repository's
+        # dry-run config is accepted, and dropping `speculate: false` fails and
+        # names speculate.
+        run: python scripts/release/test-check-bbot-dns-disabled-modules.py
+
+      - name: Regression test the bbot wrapper
+        # The wrapper is /usr/local/bin/bbot in the image: --no-deps always passed
+        # and never duplicated, dependency-installing flags refused with exit 2,
+        # a failed merge fail-closed instead of scanning with the upstream URLs.
+        # POSIX sh, with the locked PyYAML for the merger it drives.
+        env:
+          PYTHON: python
+        run: sh scripts/release/test-bbot-wrapper.sh

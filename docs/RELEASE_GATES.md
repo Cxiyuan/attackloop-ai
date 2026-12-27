@@ -21,7 +21,7 @@
 | `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
 | egress 回归 | CI `go` job | `bash egress-guard/test_entrypoint_shim.sh` | 已接入，待绿通 |
 | 秘密扫描 | CI `secrets` job | `scripts/release/scan-secrets.sh` + `scripts/release/gitleaks.toml` | 已接入，待绿通 |
-| release 脚本回归（bbot 配置合并） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ bbot venv 的锁定 PyYAML 6.0.3 + `scripts/release/test-merge-bbot-config.py` | **已绿通**（run 52154369802 / 52154373860）；M2 的语义问题见第 7 节 |
+| release 脚本回归（bbot 配置合并 / 断网检查器 / wrapper） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ bbot venv 的锁定 PyYAML 6.0.3 + `test-merge-bbot-config.py`、`test-check-bbot-dns-disabled-modules.py`、`test-bbot-wrapper.sh` | 已绿通的是合并器那一个（run 52154369802 / 52154373860）；后两个在 f3ba1ba 之后新增，待绿通 |
 | 二进制双构建 | release `binaries` + `compare-binaries` | 5 个 target zip 逐文件 SHA-256 | 已接入，待绿通 |
 | 镜像双构建 | release `images` + `compare-images` | OCI tar SHA-256 + manifest/config/layer digest | 已接入，待绿通 |
 | SBOM | release `sbom` job | Syft 1.58.0，源码 + 6 个 OCI archive → CycloneDX JSON | 已接入，待绿通 |
