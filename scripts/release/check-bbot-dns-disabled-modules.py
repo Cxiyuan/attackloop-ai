@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail if a requested bbot module watches DNS_NAME while DNS is disabled.
+"""Fail if a DNS-disabled bbot dry-run would enable a module that watches DNS_NAME.
 
 The strict dry-runs deliberately disable DNS in their throwaway config so they do
 not need a resolver. bbot 3.1.0's preset.bake() then rejects the preset when any
@@ -7,16 +7,29 @@ enabled module watches DNS_NAME:
 
     dnsresolve is required by these enabled modules but is disabled: ...
 
-This script reads the same AST metadata bbot's module loader reads
-(class-level ``watched_events`` lists of the requested modules) and fails the
-build before bbot is invoked, so a future module-list edit cannot reintroduce the
-combination. portscan is the known DNS_NAME consumer among the bbot-recon tools;
-its binary is still asserted by the command -v checks, it is just not part of the
-DNS-disabled dry-run. Suite names (lightfuzz) are checked through their suite base
-module; a member that watches DNS_NAME is still rejected by bbot's own
-preset.bake() when the dry-run runs.
+The error names the modules after the fact, so a broken module list only shows up
+as a failed build. This script reads the same AST metadata bbot's module loader
+reads (class-level ``watched_events`` lists) plus the config bbot will actually
+use, and fails before bbot is invoked.
 
-Run with the bbot venv interpreter and a comma-separated module list.
+Both module populations are checked:
+
+- the scan modules passed on the command line (``bbot -m ...``);
+- bbot's internal modules, which are enabled by default and are NOT covered by
+  ``-m`` at all. speculate/cloudcheck/dnsresolve/aggregate/... live under
+  ``bbot/modules/internal``; bbot enables each one unless its top-level config
+  key is false, and ``bbot/defaults.yml`` records the shipped defaults
+  (``speculate: True``). speculate watches DNS_NAME, which is why the dry-run
+  overrides set ``speculate: false`` (deploy/bbot/dry-run-overrides.yml).
+
+Suite names (lightfuzz) are checked through their suite base module; a member
+that watches DNS_NAME is still rejected by bbot's own preset.bake() when the
+dry-run runs. A module whose source cannot be found is an error, not a skip: the
+dry-run request and the check would otherwise silently diverge.
+
+Run with the bbot venv interpreter (it needs that venv's PyYAML and bbot tree):
+
+    check-bbot-dns-disabled-modules.py <comma-separated-modules> <config.yml>
 """
 
 import ast
@@ -24,15 +37,27 @@ import importlib.util
 import pathlib
 import sys
 
+import yaml
 
-def modules_dir() -> pathlib.Path:
+DNS_EVENT = "DNS_NAME"
+INTERNAL_DIR = pathlib.Path("modules") / "internal"
+# Not modules: the package marker and the internal module base class.
+INTERNAL_SKIP = {"__init__", "base"}
+
+
+def fail(message: str) -> "NoReturn":
+    print(f"check-bbot-dns-disabled-modules: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def bbot_package_dir() -> pathlib.Path:
     spec = importlib.util.find_spec("bbot")
     if spec is None or spec.origin is None:
-        raise SystemExit("bbot is not importable from this interpreter")
-    return pathlib.Path(spec.origin).parent / "modules"
+        fail("bbot is not importable from this interpreter")
+    return pathlib.Path(spec.origin).parent
 
 
-def module_files(root: pathlib.Path, name: str) -> list[pathlib.Path]:
+def module_files(root: pathlib.Path, name: str) -> list:
     """Return the source file(s) that define the module, at any package depth."""
     candidates = [
         root / f"{name}.py",
@@ -45,10 +70,13 @@ def module_files(root: pathlib.Path, name: str) -> list[pathlib.Path]:
     return sorted(root.rglob(f"{name}.py"))
 
 
-def watched_events(paths: list[pathlib.Path]) -> set[str]:
-    events: set[str] = set()
+def watched_events(paths: list) -> set:
+    events = set()
     for path in paths:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            fail(f"cannot parse module source {path}: {exc}")
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -63,27 +91,110 @@ def watched_events(paths: list[pathlib.Path]) -> set[str]:
     return events
 
 
+def internal_module_names(package: pathlib.Path) -> list:
+    directory = package / INTERNAL_DIR
+    if not directory.is_dir():
+        fail(
+            f"bbot internal module directory {directory} is missing; this checker reads "
+            "bbot/modules/internal to find the default-enabled modules and must be updated "
+            "if this bbot version moved them"
+        )
+    return sorted(
+        path.stem for path in directory.glob("*.py") if path.stem not in INTERNAL_SKIP
+    )
+
+
+def default_internal_modules(package: pathlib.Path) -> dict:
+    """The shipped defaults for the internal module switches (bbot/defaults.yml)."""
+    path = package / "defaults.yml"
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        fail(f"cannot read {path}: {exc}")
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        fail(f"cannot parse {path}: {exc}")
+    if not isinstance(data, dict):
+        fail(f"{path} is not a mapping")
+    return {key: value for key, value in data.items() if isinstance(value, bool)}
+
+
+def effective(config: dict, defaults: dict, name: str) -> bool:
+    """bbot enables an internal module unless its top-level config key is false."""
+    if name in config:
+        return bool(config[name])
+    return bool(defaults.get(name, True))
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: check-bbot-dns-disabled-modules.py <comma-separated-modules>", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(
+            "usage: check-bbot-dns-disabled-modules.py <comma-separated-modules> <config.yml>",
+            file=sys.stderr,
+        )
         return 2
     modules = [name for name in sys.argv[1].split(",") if name]
-    root = modules_dir()
+    config_path = pathlib.Path(sys.argv[2])
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        fail(f"cannot read {config_path}: {exc}")
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        fail(f"cannot parse {config_path}: {exc}")
+    if not isinstance(config, dict):
+        fail(f"{config_path} is not a mapping")
+
+    dns = config.get("dns")
+    if not isinstance(dns, dict) or dns.get("disable") is not True:
+        fail(
+            f"{config_path} does not set dns.disable: true; this check only covers the "
+            "DNS-disabled dry-run config"
+        )
+
+    package = bbot_package_dir()
+    modules_root = package / "modules"
+    defaults = default_internal_modules(package)
+    internal = internal_module_names(package)
+
     problems = []
-    for name in modules:
-        paths = module_files(root, name)
+    enabled_internal = []
+    for name in internal:
+        if not effective(config, defaults, name):
+            continue
+        enabled_internal.append(name)
+        paths = module_files(modules_root, name)
         if not paths:
-            problems.append(f"{name}: module source not found under {root}")
+            problems.append(f"{name} (bbot internal module): source not found under {modules_root}")
             continue
         events = watched_events(paths)
-        if "DNS_NAME" in events:
-            problems.append(f"{name}: watches DNS_NAME, incompatible with dns.disable: true")
+        if DNS_EVENT in events:
+            problems.append(
+                f"{name} (bbot internal module, enabled by default): watches {DNS_EVENT}, "
+                f"incompatible with dns.disable: true; add `{name}: false` to "
+                "deploy/bbot/dry-run-overrides.yml"
+            )
+
+    for name in modules:
+        paths = module_files(modules_root, name)
+        if not paths:
+            problems.append(f"{name} (requested with -m): module source not found under {modules_root}")
+            continue
+        events = watched_events(paths)
+        if DNS_EVENT in events:
+            problems.append(
+                f"{name} (requested with -m): watches {DNS_EVENT}, incompatible with "
+                "dns.disable: true; remove it from the dry-run module list"
+            )
+
     if problems:
-        print("DNS-disabled dry-run module list is invalid:", file=sys.stderr)
-        print("\n".join(problems), file=sys.stderr)
-        print("Remove these modules from the dry-run list (or stop disabling DNS).", file=sys.stderr)
+        print("DNS-disabled dry-run would fail bbot's preset.bake():", file=sys.stderr)
+        print("\n".join(f"  - {problem}" for problem in problems), file=sys.stderr)
         return 1
-    print(f"dns-disabled dry-run modules ok: {len(modules)} modules do not watch DNS_NAME")
+
+    print(
+        f"dns-disabled dry-run ok: {len(modules)} scan modules and "
+        f"{len(enabled_internal)} enabled internal modules ({','.join(enabled_internal)}) "
+        f"do not watch {DNS_EVENT}"
+    )
     return 0
 
 
