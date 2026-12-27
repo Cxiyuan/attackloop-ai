@@ -593,11 +593,16 @@ RUN set -eux; \
 # Strict dry-run of the bbot-recon modules. The run itself must exit 0; the checker
 # fails on Setup soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on
 # any requested module missing from the ### MODULES ENABLED ### table. HOME is a
-# throwaway dir so bbot's ~/.bbot and the wrapper-seeded config never touch /root.
+# throwaway dir so bbot's ~/.bbot and the wrapper-seeded config never touch /root;
+# DNS is disabled in that throwaway config because a dry-run never resolves the
+# target and the offline RUN must not depend on a resolver.
 RUN set -eux; \
     modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
+    mkdir -p "$home/.config/bbot"; \
+    cp /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
@@ -615,6 +620,9 @@ RUN --network=none set -eux; \
     modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
+    mkdir -p "$home/.config/bbot"; \
+    cp /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
+    printf '\ndns:\n  disable: true\n' >> "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
     rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py; \
