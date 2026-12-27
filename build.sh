@@ -22,6 +22,11 @@ set -euo pipefail
 
 cd "$(cd "$(dirname "$0")" && pwd)"
 
+# Release archives must not depend on the build machine's timezone: zip stores
+# local-time DOS timestamps. The release workflow builds every target twice and
+# compares hashes.
+export TZ=UTC
+
 info() { printf '\033[36m[*]\033[0m %s\n' "$*"; }
 ok() { printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
@@ -205,7 +210,17 @@ package_binary() {
   rm -rf "$package_root/wordlists/seclists" "$package_root/wordlists/upstream" "$package_root/wordlists/.cache"
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
-  (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
+  # Reproducible archive: two builds of the same tree must produce the same
+  # bytes. zip stores each entry's mtime (the DOS field survives -X), so pin
+  # every mtime to 1980-01-01 00:00 UTC, the earliest timestamp the format can
+  # represent. The entry list is sorted because readdir order depends on the
+  # filesystem. -X drops extra fields (uid/gid, extended timestamps).
+  find "$package_root" -exec touch -t 198001010000.00 {} +
+  (
+    cd "$ARTEX_PACKAGE_DIR"
+    find "$(basename "$package_root")" -print | LC_ALL=C sort |
+      zip -q -X -9 "$(basename "$archive")" -@
+  )
   rm -rf "$package_root"
   ok "Release archive: $archive"
 }
