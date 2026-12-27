@@ -59,9 +59,10 @@
   `snapshot.debian.org/20261227T000000Z` 决定；快照服务变更仍会让双构建比对失败。
 - 镜像双构建尚未证明可复现：首次 dry-run 中 6 个镜像的两份 fingerprint 全部不一致，
   清理工作在 follow-up 中进行，不得为变绿而收窄比较范围。
-- B1（bbot 断网 dry-run、`dns.disable`）的实现已入库，但 release dry-run 52154369786 与
-  52156244540 仍失败于 `speculate`（bbot 隐式启用的 `social`→`speculate` 依赖也监听
-  DNS_NAME），修复未完成。
+- B1（bbot 断网 dry-run、`dns.disable`）的实现已入库，run 52166926026 中 main build 1 已
+  success（speculate 与 dnsresolve 两条错误均消失）；但 QA 对 ba55ec7 静态复审 FAIL：wrapper
+  未拒绝 `--in`（`--install-all-deps` 的唯一前缀）仍可绕过 `--no-deps`（blocker），另有
+  config 缩写、`BBOT_SHARED_DEPS_DIR` 未固定等 major，修复未完成。
 - M2（executor 侧 wrapper 配置合并）的实现已入库且 `release-scripts` job 已绿（run
   52154369802/52154373860），但 QA 判定 M2-1 子键语义、M2-2 merge 失败仅 warning、M2-3
   wrapper 不强制 `--no-deps` 为 major，修复未完成。

@@ -286,8 +286,11 @@ bash scripts/release/scan-secrets.sh
    shadow 日期等）在 follow-up 中进行；**不得为了变绿而放宽 compare 的比较范围**。
 2. **未签名提交**：第 1 节要求发布提交已签名或带可验证来源，当前提交未签名；签名在打 tag 时
    再做。
-3. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。已有证据
-   （run 52154369786，public 仓库）：`binaries 1/2` 与 `binaries 2/2` 均 success，
+3. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。最新证据
+   （run 52166926026，HEAD ba55ec7）：`binaries 1/2`、`binaries 2/2`、`compare-binaries` 均
+   success；**12 个镜像里 main build 1 已 success**（speculate/dnsresolve 修复生效），其余 11
+   个 success，main build 2 仍在跑；artifact 上传未撞配额。更早的证据（run 52154369786，
+   public 仓库）：`binaries 1/2` 与 `binaries 2/2` 均 success，
    `compare-binaries` success —— **二进制双构建可复现已证明**；除 main 外 10 个 sidecar
    镜像的 build 1/2 全部 success（apt 精确版本、bbot module lock、Playwright 本地归档、离线
    数据烘焙、可复现清理都在构建层面通过）；artifact 上传未再撞配额。**main 镜像未通过**：
@@ -297,9 +300,10 @@ bash scripts/release/scan-secrets.sh
    GitHub Actions artifact 存储配额已耗尽，连 KB 级 fingerprint 上传都被拒。C 的 follow-up
    已把 OCI tar 从 artifact 与 release 中移除（镜像 job 内跑 Syft，只传 fingerprint JSON +
    SBOM JSON，上传集约 250–300 MiB）；配额释放/提升由操作者处理。
-4. 新 CI 门禁尚未全绿：`secret scan`、`web`、`release-scripts` 已绿（run 52154369802），
-   `go` 在 PR run 中已绿；`verify.sh --full` 仍红在 `web/src/app/(main)/_components/
-   main-content.tsx` 的 biome formatter 差异（已按 biome 输出重排该文件，待重跑确认）。
+4. 新 CI 门禁尚未全绿：`secret scan`、`web`、`release-scripts`、`go` 已绿（run 52166925989 /
+   52166932300 在 HEAD ba55ec7 上只有 verify 红）；`verify.sh --full` 唯一失败是
+   `scripts/release/test-bbot-wrapper.sh:237` 的 shellcheck SC1007（`HOME=` 空赋值写法，
+   与仓库既有 `HOME=''` 惯例不符）。biome formatter 那处（main-content.tsx）已修并确认绿。
    `verify.sh` 的 biome 步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
    （biome 2.5.1 不支持 `--no-errors-on-warnings`）。
 5. **第三方组件声明未签署**：`THIRD_PARTY_NOTICES.md` 为草稿，GPL/AGPL 组件
@@ -311,11 +315,15 @@ bash scripts/release/scan-secrets.sh
     当前不提供提权包装，安全边界不变；`skills/bbot-recon/SKILL.md` 已按此标注。
 7. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
 8. 上游差异审查仍是人工门禁，未由流水线证明。
-9. **B1 已合并但未通过**：`portscan` 已从 DNS-disabled dry-run 移除，`dns.disable` 与
-   `check-bbot-dns-disabled-modules.py` 已入库，release dry-run 52154369786 仍失败于
-   `speculate`（bbot 自动启用的 `social`→`speculate` 依赖链也监听 DNS_NAME；预检查只看请求的
-   模块，不看传递依赖）。把 `gowitness` 也移出该列表的尝试（607562c）**同样失败**，说明触发者
-   不止 gowitness；根因在预检查的可达依赖范围与 DNS 关停策略本身，修复由 Worker B 进行。
+9. **B1 未关闭**：`dnsdisable`/`speculate: false`/`dnsresolve: false` 与 overrides 结构化
+   merge 已入库，run 52166926026 中 **main build 1 已 success**（此前的
+   `[ERRR] ... disabled: speculate` 与 `Setup soft-failed for dnsresolve` 都不再出现）。
+   但 QA 对 ba55ec7 的静态复审仍 FAIL，B 继续修：
+   - **blocker**：wrapper 未拒绝 `--in`（bbot argparse 对 `--install-all-deps` 的唯一前缀），
+     仍可让 bbot 在末尾覆盖 `--no-deps`；
+   - major：`--confi`/`-vc` 等 config 缩写会丢操作员配置；`BBOT_SHARED_DEPS_DIR` 未固定；
+     checker/test 语义与 `scripts/release/test-bbot-wrapper.sh:237` 的 SC1007。
+   上面 barrier 未清前，B1 不计为已关闭。
 10. **M2 已合并但有重大问题**：`release-scripts` job 已绿（run 52154369802/52154373860），
    但 QA 指出 M2-1（image-owned 模块的**子键**语义：当前只按整块 `modules.<name>` 比较，
    子键级语义不清）、M2-2（merge 失败仅 warning，可能静默回退到运行时联网取数据）、M2-3
