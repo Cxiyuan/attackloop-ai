@@ -73,7 +73,11 @@ GPL 义务的履行方式：本仓库 `LICENSE` 为 AGPL-3.0；上表各组件�
   把 SecLists（commit `9d4bac7`）与 RetireJS `jsrepository-v4.json`（commit `59fe6ea`）按
   commit + SHA-256 + 字节数固定后烘焙到 `/opt/bbot-deps/data`，`deploy/bbot/bbot.yml` 与
   `scripts/release/patch-bbot-modules.py` 让模块读本地路径。nuclei 模板同样在构建期烘焙。
-  仍要联网的只有目标本身的探测流量；这一条待 dry-run 的断网校验证明。
+  仍要联网的只有目标本身的探测流量。
+  **这条尚未被证明**：能证明它的 `RUN --network=none` 断网 dry-run 目前还没跑通（main 镜像
+  仍卡在更早的 DNS-disabled dry-run，失败于 `speculate`，见
+  [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md) 第 7 节）。在它绿之前不得对外声称离线数据
+  已完成。
 
 ## 5. 生效条件
 

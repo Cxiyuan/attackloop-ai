@@ -89,7 +89,7 @@ jobs:
         # the Dockerfiles and module imports.
         run: |
           go test -count=1 ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|TestWorkerDockerfilePinsFfufMatchingMainDockerfile|TestWorkerImageShipsSkillsAtPanelPath|TestAndroidPlatformToolsPinnedInWorkerAndReaImages|TestFridaPinnedInWorkerAndReaImages|TestSandboxImagesFailClosedOnArchitectureMismatch|TestSandboxDockerfilesCopyEveryModulePackageTheyBuild'
-          go test -count=1 ./server -run 'TestPlaywrightPackageLockMatchesDockerfilePins|TestSkillPlaywrightInstallsMatchDockerfilePins'
+          go test -count=1 ./server -run 'TestPlaywrightPackageLockMatchesDockerfilePins|TestPlaywrightLockPinsBundledPrerelease|TestPlaywrightBrowserLockEnvPinsChromeForTesting|TestSkillPlaywrightInstallsMatchDockerfilePins'
 
       - name: egress-guard entrypoint regression
         # EGRESS_MODE unset must abort and an empty scope must not fall back to
@@ -253,7 +253,7 @@ jobs:
         run: bash scripts/release/scan-secrets.sh
 
   release-scripts:
-    name: release scripts (bbot config merger regressions)
+    name: release scripts (bbot config merger regressions, pyyaml 6.0.3)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -274,11 +274,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: The test lock matches the runtime lock
-        # Anti-drift: the PyYAML entry must be the same version with the same
-        # hashes as the block the image installs. Bumping requirements-runtime.lock
-        # without copying the block here fails the job instead of testing against a
-        # PyYAML the image does not use.
+      - name: The test lock matches the bbot lock and holds only PyYAML
+        # Anti-drift, two ways. The PyYAML block here must be the one the bbot venv
+        # installs (requirements-bbot.lock is what /opt/bbot/bin/python, the
+        # interpreter that runs the merger, is pinned to), and the file must not
+        # grow a second package: it is a mechanical copy, so a stale copy or a
+        # hand-added dependency fails the job instead of testing something the
+        # image never runs.
         run: |
           python - <<'PY'
           import sys
@@ -296,27 +298,49 @@ jobs:
                       if stripped.startswith("--hash="):
                           hashes.append(stripped.split("=", 1)[1])
                       else:
-                          break
+                          break  # blank line or the next package's pin
                   return version, sorted(hashes)
               raise SystemExit(f"{path}: no pyyaml pin with hashes")
 
 
-          runtime = pyyaml_block("requirements-runtime.lock")
+          def package_names(path):
+              names = []
+              for line in open(path, encoding="utf-8").read().splitlines():
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  head = line.split(" ", 1)[0]
+                  if "==" in head:
+                      names.append(head.split("==", 1)[0].lower())
+              return names
+
+
+          test_names = package_names("scripts/release/requirements-test.txt")
+          if test_names != ["pyyaml"]:
+              raise SystemExit(
+                  "scripts/release/requirements-test.txt must pin only pyyaml, got "
+                  f"{test_names}"
+              )
+
+          bbot = pyyaml_block("requirements-bbot.lock")
           test = pyyaml_block("scripts/release/requirements-test.txt")
-          if runtime != test:
+          if bbot != test:
               raise SystemExit(
                   "scripts/release/requirements-test.txt drifted from "
-                  f"requirements-runtime.lock: {test} != {runtime}"
+                  f"requirements-bbot.lock: {test[0]} with {len(test[1])} hashes != "
+                  f"{bbot[0]} with {len(bbot[1])} hashes"
               )
-          print("pyyaml", runtime[0], "with", len(runtime[1]), "hashes, in sync")
+          print("pyyaml", test[0], "with", len(test[1]), "hashes, in sync with the bbot lock")
           PY
 
       - name: Install the locked PyYAML
-        # The image's PyYAML version and hashes, copied block-for-block from
-        # requirements-runtime.lock. --only-binary=:all: keeps the install to a
-        # wheel whose hash is in the lock (the linux/amd64 cp312 manylinux wheel),
-        # and --require-hashes refuses anything else. No apt package, no
-        # unbounded pip resolution.
+        # The PyYAML the merger runs under, copied block-for-block from
+        # requirements-bbot.lock (6.0.3, not the panel runtime lock's 6.0.2: the
+        # image has two interpreters and this job tests the bbot one).
+        # --only-binary=:all: keeps the install to a wheel whose hash is in the
+        # lock -- the cp312 manylinux x86_64 wheel, confirmed present in PyPI's
+        # 6.0.3 file list -- and --require-hashes refuses anything else. No apt
+        # package, no unbounded pip resolution.
         run: |
           set -euo pipefail
           python -m pip install --no-cache-dir --disable-pip-version-check \

@@ -151,7 +151,9 @@ Record the scan id and output path in the task so every fact is traceable.
   `modules.gowitness`, `modules.medusa` and `modules.legba` on every invocation
   (they point at the baked Chromium and at the local SecLists wordlists) and
   leaves every other key alone, so an edit to one of those three keys is reverted
-  on the next run. The file as it was before the first rewrite is kept next to it
-  as `bbot.yml.artex-backup`.
+  on the next run. The sub-keys under those three modules are image-owned too:
+  put custom settings on other modules, not inside `gowitness`, `medusa` or
+  `legba`. The file as it was before the first rewrite is kept next to it as
+  `bbot.yml.artex-backup`.
 - If a scan's error.log shows a module failed, retry once without it instead
   of widening the scan.

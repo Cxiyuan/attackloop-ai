@@ -20,7 +20,7 @@
 | `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
 | egress 回归 | CI `go` job | `bash egress-guard/test_entrypoint_shim.sh` | 已接入，待绿通 |
 | 秘密扫描 | CI `secrets` job | `scripts/release/scan-secrets.sh` + `scripts/release/gitleaks.toml` | 已接入，待绿通 |
-| release 脚本回归（bbot 配置合并） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ 锁定 PyYAML + `scripts/release/test-merge-bbot-config.py` | 已接入，待绿通 |
+| release 脚本回归（bbot 配置合并） | CI `release-scripts` job | `actions/setup-python`（按 SHA 固定，Python 3.12）+ bbot venv 的锁定 PyYAML 6.0.3 + `scripts/release/test-merge-bbot-config.py` | **已绿通**（run 52154369802 / 52154373860）；M2 的语义问题见第 7 节 |
 | 二进制双构建 | release `binaries` + `compare-binaries` | 5 个 target zip 逐文件 SHA-256 | 已接入，待绿通 |
 | 镜像双构建 | release `images` + `compare-images` | OCI tar SHA-256 + manifest/config/layer digest | 已接入，待绿通 |
 | SBOM | release `sbom` job | Syft 1.58.0，源码 + 6 个 OCI archive → CycloneDX JSON | 已接入，待绿通 |
@@ -285,15 +285,22 @@ bash scripts/release/scan-secrets.sh
    shadow 日期等）在 follow-up 中进行；**不得为了变绿而放宽 compare 的比较范围**。
 2. **未签名提交**：第 1 节要求发布提交已签名或带可验证来源，当前提交未签名；签名在打 tag 时
    再做。
-3. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。除镜像双构建、
+3. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。已有证据
+   （run 52154369786，public 仓库）：`binaries 1/2` 与 `binaries 2/2` 均 success，
+   `compare-binaries` success —— **二进制双构建可复现已证明**；除 main 外 10 个 sidecar
+   镜像的 build 1/2 全部 success（apt 精确版本、bbot module lock、Playwright 本地归档、离线
+   数据烘焙、可复现清理都在构建层面通过）；artifact 上传未再撞配额。**main 镜像未通过**：
+   bbot dry-run 报 `dnsresolve is required by these enabled modules but is disabled:
+   speculate`（run 52154369786 与 52156244540 两次）。除镜像双构建、
    Syft 扫描、attestation 权限与磁盘之外，当前还有一条账号级阻断：
    GitHub Actions artifact 存储配额已耗尽，连 KB 级 fingerprint 上传都被拒。C 的 follow-up
    已把 OCI tar 从 artifact 与 release 中移除（镜像 job 内跑 Syft，只传 fingerprint JSON +
    SBOM JSON，上传集约 250–300 MiB）；配额释放/提升由操作者处理。
-4. 新 CI 门禁尚未全绿：`verify.sh --full` 曾因 shellcheck 下载 404（已修）与 biome 把 warning
-   判成失败而红；现在该步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
-   （biome 2.5.1 不支持 `--no-errors-on-warnings`），warning 仍在 `web` job 的 `biome lint`
-   里可见；需重跑确认。
+4. 新 CI 门禁尚未全绿：`secret scan`、`web`、`release-scripts` 已绿（run 52154369802），
+   `go` 在 PR run 中已绿；`verify.sh --full` 仍红在 `web/src/app/(main)/_components/
+   main-content.tsx` 的 biome formatter 差异（已按 biome 输出重排该文件，待重跑确认）。
+   `verify.sh` 的 biome 步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
+   （biome 2.5.1 不支持 `--no-errors-on-warnings`）。
 5. **第三方组件声明未签署**：`THIRD_PARTY_NOTICES.md` 为草稿，GPL/AGPL 组件
    （gowitness/legba GPL-3.0、medusa/sqlmap GPL-2.0、bbot AGPL-3.0、masscan AGPL-3.0 待确认）
    的"聚合 / 衍生"定性待法务。分发接线已入库（四个镜像 + 每个 release zip），但**未经镜像
@@ -303,7 +310,15 @@ bash scripts/release/scan-secrets.sh
     当前不提供提权包装，安全边界不变；`skills/bbot-recon/SKILL.md` 已按此标注。
 7. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
 8. 上游差异审查仍是人工门禁，未由流水线证明。
-9. QA 复审的 B1（bbot 断网 dry-run 与 portscan/`dns.disable` 配置）与 M2（executor 侧旧
-   wrapper 配置的升级路径）修复已交 Worker B，尚未合并、也未由 dry-run 验证。
+9. **B1 已合并但未通过**：`portscan` 已从 DNS-disabled dry-run 移除，`dns.disable` 与
+   `check-bbot-dns-disabled-modules.py` 已入库，release dry-run 52154369786 仍失败于
+   `speculate`（bbot 自动启用的 `social`→`speculate` 依赖链也监听 DNS_NAME；预检查只看请求的
+   模块，不看传递依赖）。把 `gowitness` 也移出该列表的尝试（607562c）**同样失败**，说明触发者
+   不止 gowitness；根因在预检查的可达依赖范围与 DNS 关停策略本身，修复由 Worker B 进行。
+10. **M2 已合并但有重大问题**：`release-scripts` job 已绿（run 52154369802/52154373860），
+   但 QA 指出 M2-1（image-owned 模块的**子键**语义：当前只按整块 `modules.<name>` 比较，
+   子键级语义不清）、M2-2（merge 失败仅 warning，可能静默回退到运行时联网取数据）、M2-3
+   （wrapper 不强制 `--no-deps`）三项为 major，Worker B 正在修；`deploy/bbot/data-lock.env`
+   注释里的 "copies ... on first use" 与实际"每次调用 merge"不一致，同属 M2-1 范围。
 
 本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。

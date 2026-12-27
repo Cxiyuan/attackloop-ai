@@ -59,8 +59,14 @@
   `snapshot.debian.org/20261227T000000Z` 决定；快照服务变更仍会让双构建比对失败。
 - 镜像双构建尚未证明可复现：首次 dry-run 中 6 个镜像的两份 fingerprint 全部不一致，
   清理工作在 follow-up 中进行，不得为变绿而收窄比较范围。
-- QA 复审的 B1（bbot 断网 dry-run、portscan 与 `dns.disable` 配置）与 M2（executor 侧旧
-  wrapper 配置的升级路径）修复尚未合并与验证。
+- B1（bbot 断网 dry-run、`dns.disable`）的实现已入库，但 release dry-run 52154369786 与
+  52156244540 仍失败于 `speculate`（bbot 隐式启用的 `social`→`speculate` 依赖也监听
+  DNS_NAME），修复未完成。
+- M2（executor 侧 wrapper 配置合并）的实现已入库且 `release-scripts` job 已绿（run
+  52154369802/52154373860），但 QA 判定 M2-1 子键语义、M2-2 merge 失败仅 warning、M2-3
+  wrapper 不强制 `--no-deps` 为 major，修复未完成。
+- 镜像双构建：二进制已证明可复现（compare-binaries success），10 个 sidecar 镜像双构建通过，
+  但 main 镜像尚未构建成功（卡在 B1），因此镜像层面的可复现性仍未证明。
 - 发布提交未签名（第 1 节要求已签名或带可验证来源），签名在打 tag 时再做。
 - Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
 
