@@ -26,6 +26,7 @@
 | `SHA256SUMS` | release `attest` job | `scripts/release/write-checksums.sh` + `sha256sum -c` | 已接入，待绿通 |
 | provenance / attestation | release `attest` job | `actions/attest-build-provenance`（文件级 subject） | 已接入，待绿通 |
 | 发布说明 | release `release` job（仅 tag） | `scripts/release/render_release_notes.py` + `docs/release-notes-template.md` | 已接入，待绿通 |
+| 第三方组件声明 | 人工 + 发布物检查 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) + CycloneDX SBOM | 草稿未签署，发布前需 owner/法务签字 |
 | 上游差异审查 | 人工 | 对照上游基线 `ee55769` 审阅 diff | 未自动化 |
 
 ## 1. 发布前置条件
@@ -109,6 +110,9 @@
 - [ ] 两套干净环境使用相同输入各构建一次，产物哈希一致；差异已记录原因并经操作者批准。
       自动项：release `binaries`（两个独立 job）与 `images`（matrix `build: 1/2`）；
       限制见第 6.4 节。尚未实际运行。
+- [ ] 发布物包含 `THIRD_PARTY_NOTICES.md`，列全镜像内的第三方组件、版本、许可证与源码地址；
+      GPL/AGPL 组件（gowitness、legba、medusa、masscan、sqlmap、bbot）提供对应源码获取方式。
+      现状：文件已入库（草稿，**未签署**）；镜像内 `COPY` 与 zip 打包接线待 B 分支定稿后补上。
 - [ ] 发布说明写明版本、上游基线 commit、差异摘要、依赖变更与已知风险。
       自动项：tag 事件的 `release` job 用 `render_release_notes.py` 渲染；
       模板为 `docs/release-notes-template.md`。上游基线固定为 `ee55769`。
@@ -278,7 +282,13 @@ bash scripts/release/scan-secrets.sh
    判成失败而红；现在该步骤用 `biome ci . --diagnostic-level=error`，只有 error 级诊断致命
    （biome 2.5.1 不支持 `--no-errors-on-warnings`），warning 仍在 `web` job 的 `biome lint`
    里可见；需重跑确认。
-9. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
-10. 上游差异审查仍是人工门禁，未由流水线证明。
+9. **第三方组件声明未签署**：`THIRD_PARTY_NOTICES.md` 为草稿，GPL/AGPL 组件
+   （gowitness/legba GPL-3.0、medusa/sqlmap GPL-2.0、bbot AGPL-3.0、masscan AGPL-3.0 待确认）
+   的"聚合 / 衍生"定性待法务；该文件尚未随镜像与 zip 分发（接线在 B 分支定稿后补）。
+10. **`portscan` 在默认 executor 下不可用**：masscan 需要 root/`CAP_NET_RAW`，agent 以
+    uid 10001 + `no-new-privileges` 运行。masscan 保留在镜像中供将来经批准的特权路径使用，
+    当前不提供提权包装，安全边界不变；`skills/bbot-recon/SKILL.md` 已按此标注。
+11. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
+12. 上游差异审查仍是人工门禁，未由流水线证明。
 
 本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。

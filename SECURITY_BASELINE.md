@@ -44,6 +44,13 @@
 - 新发布流水线与新增 CI 门禁尚未在 GitHub Actions 上跑出绿色结果。首次 `release-gates`
   push 的 dry-run 是唯一证据来源；在它全绿并被审阅之前不得 tag、不得创建 GitHub Release、
   不得推送镜像（`docs/RELEASE_GATES.md` 的自动项保持未勾选）。
+- 第三方组件声明未签署：镜像内含 GPL/AGPL 组件（gowitness、legba、medusa、masscan、sqlmap、
+  bbot），[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 为草稿，源码获取方式与"聚合/衍生"
+  定性待 owner 与法务书面确认；签字前不得对外声称第三方合规已确认，该文件也尚未随镜像与
+  zip 分发。
+- `portscan` 模块在默认 executor（uid 10001 + `no-new-privileges`）下不可用：masscan 需要
+  root/`CAP_NET_RAW`。masscan 保留在镜像供将来经批准的特权路径使用，不提供提权包装，
+  安全边界不变。
 - 上游差异审查仍是人工门禁（对照上游基线 `ee55769`），未由流水线证明。
 - 镜像发布物仅 `linux/amd64`；多架构发布需另立变更（apt 运行期阶段需要 QEMU）。
 - apt 包版本只由快照时间戳间接固定，没有逐包 `=version` 断言；快照服务变更会让双构建比对失败。

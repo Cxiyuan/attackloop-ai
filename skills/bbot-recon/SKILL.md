@@ -5,12 +5,17 @@ description: "Invoke this skill when a hunt task needs breadth-first recon on an
 
 # bbot-recon: recursive recon under program-policy gates
 
-bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.0.2 at
-`/usr/local/bin/bbot`, venv `/opt/bbot`, module dependencies preinstalled in
-the image) chains every discovery into an event graph and emits structured
-JSON. Use it for breadth. Keep the single-purpose tools (subfinder, httpx,
-katana, ffuf, nuclei) when you need exact control over individual requests or
-a single host. ffuf wordlists are bundled at `/opt/wordlists/` in the image
+bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.1.0 at
+`/usr/local/bin/bbot`, venv `/opt/bbot`) chains every discovery into an event
+graph and emits structured JSON. Its module dependencies are installed at build
+time from a hash-locked set plus pinned per-tool binaries, so a scan never
+resolves dependencies (see the `--no-deps` note under Recipes); a module whose
+non-Python tool cannot run under the default executor is unavailable regardless,
+as `portscan` is.
+
+Use it for breadth. Keep the single-purpose tools (subfinder, httpx, katana,
+ffuf, nuclei) when you need exact control over individual requests or a single
+host. ffuf wordlists are bundled at `/opt/wordlists/` in the image
 (`./wordlists/` locally): `common.txt`, `api.txt`, `subdomains.txt`, `params.txt`.
 
 ## Hard gates (read before running anything)
@@ -33,11 +38,14 @@ a single host. ffuf wordlists are bundled at `/opt/wordlists/` in the image
    provides a key for a permitted source, pass it via
    `-c modules.<name>.api_key=...` and never echo it.
 5. **Never** run the `kitchen-sink` preset on a live bounty target.
-6. Module deps are preinstalled in the image, so every run passes `--no-deps`.
-   If a module still complains about a dependency, record it as unavailable
-   and continue without it: runtime pip does not work under egress allowlists.
+6. Module deps are installed at build time (Python set from
+   `requirements-bbot-modules.lock`, non-pip tools as pinned binaries/apt
+   packages), so every run passes `--no-deps`. If a module still complains about
+   a dependency, record it as unavailable and continue without it: runtime pip
+   does not work under egress allowlists. Preinstalled is not the same as
+   usable — see `portscan` below.
 
-## Modes and module sets (v3.0.2, all keyless)
+## Modes and module sets (v3.1.0, all keyless)
 
 **Mode P (passive, zero-touch)**: run with seeds only (`-s`, no `-t`) so
 nothing enters scope and no module contacts the target. Sources: `crt`,
@@ -56,9 +64,17 @@ rate control).
 
 **Loud/invasive**, explicit permission only: `paramminer_getparams`,
 `paramminer_headers`, `paramminer_cookies`, `virtualhost`, `waf_bypass`,
-`bypass403`, `dnsbrute`, `dnsbrute_mutations`, `portscan`, `lightfuzz`,
+`bypass403`, `dnsbrute`, `dnsbrute_mutations`, `lightfuzz`,
 `nuclei`, `legba`, `medusa`, `host_header`, `url_manipulation`,
 `generic_ssrf`.
+
+**`portscan` is not usable here.** masscan needs `root` or `CAP_NET_RAW`, and
+agent processes run as uid 10001 with `no-new-privileges`; the module therefore
+cannot open raw sockets and its scans fail. masscan stays in the image for a
+future privileged path approved by the owner — do not try to escalate, wrap it
+in `sudo`, or ask for privilege changes. Use the dedicated tools for connectivity
+checks (`nmap`/`httpx` where the program allows them) and record port findings as
+unavailable when only raw-socket scanning would answer.
 
 ## Recipes
 
@@ -66,10 +82,12 @@ Common tail for every run: `-om json,txt -o bbot-output -n <intent-name> -y --no
 Run bbot from your working directory (this intent's work directory, the
 default CWD) and keep `-o` relative: the output must land inside that
 directory, because `ingest_bbot` refuses any path outside it.
-`--no-deps` is mandatory: module dependencies are baked into the image, and a
+`--no-deps` is mandatory: module dependencies are installed at build time, and a
 scan-time dependency check would run pip, which fails (or hangs) under a
-program's egress allowlist. One scan per intent, named after it
-(`passive-subdoms`, `takeover`, `params`).
+program's egress allowlist. `--no-deps` does not make every module runnable:
+`portscan` is still unavailable under the default executor (see above).
+
+One scan per intent, named after it (`passive-subdoms`, `takeover`, `params`).
 
 0. Sanity first: `bbot --version && bbot -l | head -40` (the table lists each
    module's Needs-API-Key and flags; trust it over memory).
