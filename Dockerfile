@@ -201,10 +201,12 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ARG TARGETARCH
 # Same fixed snapshot as the tools stage. Every direct package is pinned to the
-# version that snapshot's Packages indexes list (bookworm main/updates/security);
-# chromium serves bbot's gowitness module and the rest of the additions are
-# Playwright 1.65.1's Debian 12 install-deps set, so `playwright install chromium`
-# runs without --with-deps and resolves nothing at build time.
+# version that snapshot's Packages indexes list (bookworm main/updates/security).
+# chromium serves bbot's gowitness module; make, gcc, p7zip-full, libssl-dev and
+# openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
+# finds nothing to install; the rest of the additions are Playwright 1.65.1's
+# Debian 12 install-deps set, so `playwright install chromium` runs without
+# --with-deps and resolves nothing at build time.
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
       amd64) SSHPASS="sshpass=1.09-1+b1" ;; \
@@ -230,6 +232,8 @@ RUN set -eux; \
       rpcbind=1.2.6-6+b1 sqlite3=3.40.1-2+deb12u2 xxd=2:9.0.1378-2+deb12u2 \
       hashcat=6.2.6+ds1-1+b1 hydra=9.4-1 john=1.9.0-2 ncrack=0.7+debian-4 \
       openssh-client=1:9.2p1-2+deb12u10 ssh-audit=2.5.0-1 \
+      make=4.3-4.1 gcc=4:12.2.0-3 p7zip-full=16.02+really26.02+dfsg-0+deb12u1 \
+      libssl-dev=3.0.22-1~deb12u2 openssl=3.0.22-1~deb12u2 \
       chromium=156.0.8078.159-1~deb12u1 xvfb=2:21.1.7-3+deb12u13 \
       fonts-noto-color-emoji=2.042-0+deb12u1 fonts-unifont=1:15.0.01-2 \
       libfontconfig1=2.14.1-4 libfreetype6=2.12.1+dfsg-5+deb12u4 \
