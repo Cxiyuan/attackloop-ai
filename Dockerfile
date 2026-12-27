@@ -104,6 +104,25 @@ ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa2
 ARG DALFOX_VERSION=v3.2.4
 ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb8bb7eca2
 ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
+# bbot-recon module tools, at the versions bbot 3.1.0's modules pin by default
+# (gowitness 3.1.1, fingerprintx 1.1.4, legba 1.1.1). Every asset is pinned by
+# byte size and SHA-256 per architecture. gowitness publishes a raw binary; the
+# other two are tarballs.
+ARG GOWITNESS_VERSION=3.1.1
+ARG GOWITNESS_BYTES_AMD64=48738488
+ARG GOWITNESS_SHA256_AMD64=57b3188e24782c27fdf72493ce599537efd3187d03b80f8afe733c72d68c5517
+ARG GOWITNESS_BYTES_ARM64=46989496
+ARG GOWITNESS_SHA256_ARM64=a24284b4df4ea94a34edc55232b5d102555dcd01c73b1eb950ac4e304f753784
+ARG FINGERPRINTX_VERSION=1.1.4
+ARG FINGERPRINTX_BYTES_AMD64=3177115
+ARG FINGERPRINTX_SHA256_AMD64=28be7f208fcef4fa58a37cec4ab09a520551235b27304efc6b2719a162350512
+ARG FINGERPRINTX_BYTES_ARM64=2925833
+ARG FINGERPRINTX_SHA256_ARM64=00540e8f7cc5f0d7ab22a4108869946af47322458dd630b77dfb377a95b600d8
+ARG LEGBA_VERSION=1.1.1
+ARG LEGBA_BYTES_AMD64=12600422
+ARG LEGBA_SHA256_AMD64=7a01c975e5329e8f819ca552b9b734102ffbd30f1b6f7739b1cf1108a22eb096
+ARG LEGBA_BYTES_ARM64=11832107
+ARG LEGBA_SHA256_ARM64=dd50d37f1d6d7c4e64460816b46d5790223c6a4583fa2230da7bd506f272d9e0
 ARG SQLMAP_VERSION=1.9.9
 ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
 # Every apt fetch in this file goes through one fixed snapshot.debian.org timestamp
@@ -127,26 +146,47 @@ RUN set -eux; \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; \
+      amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; LEGBA_ARCH=x86_64; \
              NUCLEI_SUM="$NUCLEI_SHA256_AMD64"; HTTPX_SUM="$HTTPX_SHA256_AMD64"; \
              SUBFINDER_SUM="$SUBFINDER_SHA256_AMD64"; KATANA_SUM="$KATANA_SHA256_AMD64"; \
-             FFUF_SUM="$FFUF_SHA256_AMD64"; DALFOX_SUM="$DALFOX_SHA256_AMD64" ;; \
-      arm64) PD_ARCH=arm64; FFUF_ARCH=arm64; DALFOX_ARCH=aarch64; \
+             FFUF_SUM="$FFUF_SHA256_AMD64"; DALFOX_SUM="$DALFOX_SHA256_AMD64"; \
+             GOWITNESS_SUM="$GOWITNESS_SHA256_AMD64"; GOWITNESS_BYTES="$GOWITNESS_BYTES_AMD64"; \
+             FINGERPRINTX_SUM="$FINGERPRINTX_SHA256_AMD64"; FINGERPRINTX_BYTES="$FINGERPRINTX_BYTES_AMD64"; \
+             LEGBA_SUM="$LEGBA_SHA256_AMD64"; LEGBA_BYTES="$LEGBA_BYTES_AMD64" ;; \
+      arm64) PD_ARCH=arm64; FFUF_ARCH=arm64; DALFOX_ARCH=aarch64; LEGBA_ARCH=arm64; \
              NUCLEI_SUM="$NUCLEI_SHA256_ARM64"; HTTPX_SUM="$HTTPX_SHA256_ARM64"; \
              SUBFINDER_SUM="$SUBFINDER_SHA256_ARM64"; KATANA_SUM="$KATANA_SHA256_ARM64"; \
-             FFUF_SUM="$FFUF_SHA256_ARM64"; DALFOX_SUM="$DALFOX_SHA256_ARM64" ;; \
+             FFUF_SUM="$FFUF_SHA256_ARM64"; DALFOX_SUM="$DALFOX_SHA256_ARM64"; \
+             GOWITNESS_SUM="$GOWITNESS_SHA256_ARM64"; GOWITNESS_BYTES="$GOWITNESS_BYTES_ARM64"; \
+             FINGERPRINTX_SUM="$FINGERPRINTX_SHA256_ARM64"; FINGERPRINTX_BYTES="$FINGERPRINTX_BYTES_ARM64"; \
+             LEGBA_SUM="$LEGBA_SHA256_ARM64"; LEGBA_BYTES="$LEGBA_BYTES_ARM64" ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     mkdir -p /out; \
-    fetch() { base="$1"; asset="$2"; want="$3"; name="$4"; \
+    fetch() { base="$1"; asset="$2"; want="$3"; name="$4"; want_bytes="${5:-}"; \
       rm -rf /tmp/t; mkdir -p /tmp/t/x; \
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$base/$asset" -o "/tmp/t/$asset"; \
+      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 "$base/$asset" -o "/tmp/t/$asset"; \
+      if [ -n "$want_bytes" ]; then \
+        got_bytes="$(wc -c < "/tmp/t/$asset" | tr -d ' ')"; \
+        if [ "$got_bytes" != "$want_bytes" ]; then echo "size mismatch for $asset: want $want_bytes got $got_bytes" >&2; exit 1; fi; \
+      fi; \
       if [ -z "$want" ]; then echo "no pinned digest for $asset" >&2; exit 1; fi; \
       got="$(sha256sum "/tmp/t/$asset" | cut -d' ' -f1)"; \
       if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
       case "$asset" in *.zip) unzip -q "/tmp/t/$asset" -d /tmp/t/x ;; *) tar -xzf "/tmp/t/$asset" -C /tmp/t/x ;; esac; \
       find /tmp/t/x -type f -name "$name" -exec install -m 0755 {} /out/ \; ; \
       [ -x "/out/$name" ] || { echo "$name not found in $asset" >&2; exit 1; }; \
+      rm -rf /tmp/t; }; \
+    fetch_raw() { url="$1"; want="$2"; name="$3"; want_bytes="$4"; \
+      rm -rf /tmp/t; mkdir -p /tmp/t; \
+      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 "$url" -o "/tmp/t/$name"; \
+      if [ -z "$want" ]; then echo "no pinned digest for $name" >&2; exit 1; fi; \
+      got_bytes="$(wc -c < "/tmp/t/$name" | tr -d ' ')"; \
+      if [ "$got_bytes" != "$want_bytes" ]; then echo "size mismatch for $name: want $want_bytes got $got_bytes" >&2; exit 1; fi; \
+      got="$(sha256sum "/tmp/t/$name" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $name: want $want got $got" >&2; exit 1; fi; \
+      install -m 0755 "/tmp/t/$name" /out/; \
+      [ -x "/out/$name" ] || { echo "$name not installed" >&2; exit 1; }; \
       rm -rf /tmp/t; }; \
     gh="https://github.com"; \
     fetch "$gh/projectdiscovery/nuclei/releases/download/$NUCLEI_VERSION" \
@@ -161,6 +201,12 @@ RUN set -eux; \
       "ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" "$FFUF_SUM" ffuf; \
     fetch "$gh/hahwul/dalfox/releases/download/$DALFOX_VERSION" \
       "dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" "$DALFOX_SUM" dalfox; \
+    fetch "$gh/praetorian-inc/fingerprintx/releases/download/v${FINGERPRINTX_VERSION}" \
+      "fingerprintx_${FINGERPRINTX_VERSION}_linux_${PD_ARCH}.tar.gz" "$FINGERPRINTX_SUM" fingerprintx "$FINGERPRINTX_BYTES"; \
+    fetch "$gh/evilsocket/legba/releases/download/${LEGBA_VERSION}" \
+      "legba-${LEGBA_VERSION}-linux-${LEGBA_ARCH}.tar.gz" "$LEGBA_SUM" legba "$LEGBA_BYTES"; \
+    fetch_raw "$gh/sensepost/gowitness/releases/download/${GOWITNESS_VERSION}/gowitness-${GOWITNESS_VERSION}-linux-${PD_ARCH}" \
+      "$GOWITNESS_SUM" gowitness "$GOWITNESS_BYTES"; \
     git clone --quiet --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     commit="$(git -C /opt/sqlmap rev-parse HEAD)"; \
     if [ "$commit" != "$SQLMAP_COMMIT" ]; then echo "sqlmap commit mismatch: want $SQLMAP_COMMIT got $commit" >&2; exit 1; fi; \
@@ -202,7 +248,9 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
 ARG TARGETARCH
 # Same fixed snapshot as the tools stage. Every direct package is pinned to the
 # version that snapshot's Packages indexes list (bookworm main/updates/security).
-# chromium serves bbot's gowitness module; make, gcc, p7zip-full, libssl-dev and
+# chromium serves bbot's gowitness module; medusa and masscan are the bbot tools
+# the Debian packages provide (medusa's package includes the self-contained snmp
+# module the bbot medusa module calls); make, gcc, p7zip-full, libssl-dev and
 # openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
 # finds nothing to install; the rest of the additions are Playwright 1.65.1's
 # Debian 12 install-deps set, so `playwright install chromium` runs without
@@ -231,6 +279,7 @@ RUN set -eux; \
       python3-impacket=0.10.0-4 python3-paramiko=2.12.0-2 python3-scapy=2.5.0+dfsg-2 \
       rpcbind=1.2.6-6+b1 sqlite3=3.40.1-2+deb12u2 xxd=2:9.0.1378-2+deb12u2 \
       hashcat=6.2.6+ds1-1+b1 hydra=9.4-1 john=1.9.0-2 ncrack=0.7+debian-4 \
+      medusa=2.2-7+b1 masscan=2:1.3.2+ds1-1 \
       openssh-client=1:9.2p1-2+deb12u10 ssh-audit=2.5.0-1 \
       make=4.3-4.1 gcc=4:12.2.0-3 p7zip-full=16.02+really26.02+dfsg-0+deb12u1 \
       libssl-dev=3.0.22-1~deb12u2 openssl=3.0.22-1~deb12u2 \
@@ -329,6 +378,16 @@ RUN set -eux; \
 # dependency the lock did not install, and scans run with --no-deps under an
 # egress allowlist.
 #
+# /usr/local/bin/bbot is a wrapper, not a symlink: it exports
+# BBOT_SHARED_DEPS_DIR=/opt/bbot-deps. Agent scans run as the executor, whose HOME
+# is a runtime volume, so bbot's default $HOME-based tools dir would not contain the
+# tools baked into this image. The fixed shared dir lets the retirejs module resolve
+# its Node/retire layout (/opt/bbot-deps/tools/node and retirejs) and gives every
+# scan the same tools/cache/temp tree. The nuclei module normally runs
+# `nuclei -update-templates` on its first setup; that would fetch unpinned templates
+# at build or scan time, so the installed module is patched to reuse the baked,
+# pinned /opt/nuclei-templates tree linked at /opt/bbot-deps/tools/nuclei-state.
+#
 # orjson <= 3.13.0 is unpatched (CVE-2026-111182, CVE-2026-111186,
 # CVE-2026-111189). Trail of Bits' meteorjson fork keeps the 3.13 API and fixes
 # the reported flaws; meteorjson-orjson installs a .pth import hook so bbot's
@@ -352,10 +411,24 @@ RUN set -eux; \
     rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh; \
     rm -rf /root/.cache/pip /tmp/pip-*; \
     find /opt/bbot -name __pycache__ -type d -prune -exec rm -rf {} +; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps /opt/bbot-deps/tools /opt/bbot-deps/cache /opt/bbot-deps/temp /opt/bbot-deps/lib; \
+    nuclei_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "nuclei.py"))')"; \
+    grep -q 'if not uncontended and self._templates_installed():' "$nuclei_py"; \
+    sed -i 's/if not uncontended and self._templates_installed():/if self._templates_installed():/' "$nuclei_py"; \
+    ! grep -q 'if not uncontended and self._templates_installed():' "$nuclei_py"; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/tools/nuclei-state; \
+    ln -sfn /opt/nuclei-templates /opt/bbot-deps/tools/nuclei-state/templates; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
-    ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
+    rm -f /usr/local/bin/bbot; \
+    printf '%s\n' '#!/bin/sh' \
+      '# bbot keeps install-once tools and libs under $HOME by default. Agent scans run' \
+      '# as the executor, whose HOME is a volume created at runtime, so the tools baked' \
+      '# into this image must live at a fixed path every invocation shares.' \
+      'export BBOT_SHARED_DEPS_DIR="${BBOT_SHARED_DEPS_DIR:-/opt/bbot-deps}"' \
+      'exec /opt/bbot/bin/bbot "$@"' > /usr/local/bin/bbot; \
+    chmod 0755 /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
@@ -367,11 +440,13 @@ RUN set -eux; \
     bbot --version >/dev/null; \
     /opt/bbot/bin/pip uninstall -y orjson; \
     /opt/bbot/bin/python -c 'import orjson, meteorjson; assert orjson is meteorjson, orjson.__file__'; \
-    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
-    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei >/dev/null 2>&1 || true; \
+    bbot --dry-run --no-deps -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,portscan,nuclei --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
     rm -f /tmp/bbot-dry.log; \
-    rm -rf /root/.cache/bbot
+    rm -rf /root/.cache/bbot /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+           /opt/bbot-deps/tools/nuclei-templates.lock \
+           /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache
 
 
 # Preinstall Playwright MCP and CLI so no network download is needed at runtime.
@@ -424,6 +499,51 @@ RUN set -eux; \
     sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
       sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'; \
     rm -f /tmp/playwright-archive-server.log
+
+# retire.js 5.3.0 for bbot's retirejs module (the module's default version). The
+# module runs <deps>/tools/node/bin/node <deps>/tools/retirejs/node_modules/.bin/retire,
+# so the npm tree is installed from a lock into /opt/retire and linked into bbot's
+# fixed shared tools dir as well as /usr/local/bin. --ignore-scripts keeps npm
+# lifecycle scripts out of the build; the lock's integrity hashes cover the full
+# 35-package tree.
+COPY deploy/retire/package.json deploy/retire/package-lock.json /opt/retire/
+RUN set -eux; \
+    cd /opt/retire; \
+    npm ci --ignore-scripts --no-audit --no-fund; \
+    rm -rf /root/.npm/_logs /root/.npm/_cacache; \
+    test "$(node -p 'require("/opt/retire/node_modules/retire/package.json").version')" = "5.3.0"; \
+    ln -sf /opt/retire/node_modules/.bin/retire /usr/local/bin/retire; \
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/tools/node/bin /opt/bbot-deps/cache/retire_cache; \
+    ln -sfn /usr/local/bin/node /opt/bbot-deps/tools/node/bin/node; \
+    ln -sfn /opt/retire /opt/bbot-deps/tools/retirejs; \
+    test "$(retire --version)" = "5.3.0"
+
+# Build-time assertions for the bbot-recon tool set: every tool is on PATH so the
+# bbot modules' bare-name exec resolves it, the downloaded binaries carry the target
+# architecture, and the pinned versions plus medusa's SNMP module are live. masscan
+# and medusa come from the pinned apt list; nuclei is the tools-stage binary (the
+# same 3.11.1 the module pins), not a second install.
+RUN set -eux; \
+    for tool in gowitness fingerprintx legba medusa masscan nuclei retire; do command -v "$tool" >/dev/null; done; \
+    arch="$(dpkg --print-architecture)"; \
+    for bin in /usr/local/bin/gowitness /usr/local/bin/fingerprintx /usr/local/bin/legba; do \
+      machine="$(od -An -tx1 -j 18 -N 2 "$bin" | tr -d '[:space:]')"; \
+      case "${arch}:${machine}" in \
+        amd64:3e00|arm64:b700) ;; \
+        *) echo "${bin} architecture mismatch: image is ${arch}, ELF machine is ${machine}" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    timeout 10 gowitness version | grep -q '3\.1\.1'; \
+    timeout 10 fingerprintx --help >/dev/null; \
+    timeout 10 legba --version | grep -q '1\.1\.1'; \
+    timeout 10 medusa -d 2>&1 | grep -qi 'snmp'; \
+    masscan --version 2>&1 | grep -q '1\.3\.2'; \
+    nuclei -version 2>&1 | grep -q '3\.11\.1'; \
+    test "$(retire --version)" = "5.3.0"; \
+    test -x /opt/bbot-deps/tools/node/bin/node; \
+    test -x /opt/bbot-deps/tools/retirejs/node_modules/.bin/retire; \
+    test -d /opt/bbot-deps/tools/nuclei-state/templates/http; \
+    grep -q 'BBOT_SHARED_DEPS_DIR' /usr/local/bin/bbot
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
