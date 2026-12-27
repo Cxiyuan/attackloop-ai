@@ -13,7 +13,7 @@
 - 禁止隐藏 API、硬编码凭据/令牌、作者专属远程控制通道。认证异常必须 fail-closed；`ARTEX_RUNNER_TOKEN` 必须非空；默认只绑定 loopback；Docker socket 与 runner 按高权限边界保护。
 - 出站流量必须显式 `EGRESS_MODE=enforce`；空 scope 不得回退 `monitor`。本地流量录制和上下文统计必须明确告知并经操作员开启。
 - 发布必须满足 [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md)：依赖锁定与哈希、SBOM、SHA256、provenance/签名、可复现构建和上游差异审查。无法证明来源或完整性的依赖不得进入构建。
-- 已知未关闭项见 `SECURITY_BASELINE.md` 第 0 节；其中 `traffic_capture` 默认仍为 `true`，发布前必须处理。
+- 已知未关闭项见 `SECURITY_BASELINE.md` 第 0 节（目前是"发布流水线尚未跑出绿色结果"、"上游差异审查未自动化"、"镜像仅 amd64"、"apt 无逐包版本断言"）；发布门禁的勾选状态以 `docs/RELEASE_GATES.md` 为准，未绿通前不得勾选。
 - 不提交真实目标、凭据、Cookie、模型会话和测试证据。发现向第三方回传数据或绕过人工确认的代码，立即阻止合并并按安全事件处理。
 
 ## 已验证的环境开关

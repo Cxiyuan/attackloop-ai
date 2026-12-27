@@ -28,9 +28,13 @@
 #     is the full OCI tar SHA-256 from build 2.
 #   * images are linux/amd64 only. Multi-arch release images would double the
 #     matrix and need QEMU for the apt runtime stages; that is a separate change.
-#   * apt/yum packages installed inside the Dockerfiles are not snapshot-pinned;
-#     a repo snapshot moving between the two builds will fail the comparison
-#     visibly rather than being ignored.
+#   * every apt source in the five Dockerfiles points at one fixed
+#     snapshot.debian.org timestamp (20261227T000000Z), so both builds resolve the
+#     same package bytes; there is no yum/dnf stage to pin. The snapshot is still
+#     an external service: if it goes away or drops that timestamp, the two builds
+#     stop matching and compare-repro fails visibly instead of passing on
+#     different packages -- re-pin the timestamp in all five Dockerfiles at once
+#     when that happens. Individual apt packages carry no `=version` pin.
 #
 # Every action is pinned to a 40-character commit SHA with the release version
 # in a comment. Third-party binaries (syft, gitleaks, shellcheck) are pinned by

@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | Go 模块完整性 | CI `go` job | `go mod verify`、`go mod tidy -diff` | 已接入，待绿通 |
 | npm 锁定安装 | CI `web` / `verify` job | `npm ci --ignore-scripts`；`npm ci` | 已接入，待绿通 |
-| Python `--require-hashes` | release `images` job（构建 jepa 镜像） | `Dockerfile.jepa` + `jepa_service/requirements.lock` | 主镜像运行期 pip 仍未关闭，见第 7 节 |
+| Python `--require-hashes` | release `images` job（构建全部含 pip 的镜像；无哈希即构建失败） | `requirements-runtime.lock`、`requirements-bbot*.lock`、`Dockerfile.jepa` + `jepa_service/requirements.lock` | 已接入，待绿通 |
 | 容器基础镜像 digest | CI `go` job | `go test ./sandbox -run TestDockerfile...` | 已接入，待绿通 |
 | 依赖/工具版本 pin | CI `go` job | Dockerfile pin tests（ffuf、adb、Frida、Playwright、TARGETARCH） | 已接入，待绿通 |
 | `scripts/verify.sh --full` | CI `verify` job | `bash scripts/verify.sh --full` | 已接入，待绿通 |
@@ -42,11 +42,22 @@
 - [ ] npm：存在 `web/package-lock.json`；构建只用 `npm ci`；不执行 `npm install` 或运行时 `npx` 拉取。
       自动项：CI 的 `npm ci --ignore-scripts`；release `binaries` job 显式 `npm ci` 后以
       `ARTEX_SKIP_NPM_CI=1` 调 `build.sh`。
+      镜像内的 Playwright 组件（`@playwright/cli`、`@playwright/mcp`、`playwright`）用
+      `deploy/playwright/package.json` + `package-lock.json` 走 `npm ci --ignore-scripts`，
+      由 lock 的 integrity 与构建期版本断言（`node -p require(...).version` 逐个比对 Dockerfile ARG）
+      验证，归入 release `images` job。
 - [ ] Python：所有安装使用 `--require-hashes` 锁文件；没有无哈希的 `pip install`。
-      **未关闭**：`Dockerfile.jepa` 使用 `jepa_service/requirements.lock --require-hashes`；
-      主 `Dockerfile` 的运行期 pip 仍只固定版本。见第 7 节第 1 项。
+      现状：`Dockerfile.jepa` 用 `jepa_service/requirements.lock`；主 `Dockerfile` 的运行期
+      pip 用仓库根目录的 `requirements-runtime.lock`（`pip install --require-hashes -r ...`，
+      每行带 `--hash=sha256:`）；`Dockerfile.worker` 的 frida 与 bbot 安装分别用
+      `requirements-frida.txt`、`requirements-bbot.lock`、`requirements-bbot-meteorjson.lock`，
+      同样带哈希。校验者是镜像构建本身：缺哈希或哈希不符时 `pip install` 直接失败，
+      因此归入 release `images` job（及 CI 中任何构建镜像的步骤）。
+      人工项：新增 Python 依赖必须重新生成锁文件，不许在 Dockerfile 里追加裸 `pip install`。
 - [ ] bbot：只从固定版本、带哈希的锁文件安装；禁止构建期动态解析或在线升级。
-      仍为人工审查项；release workflow 不安装 bbot。
+      `Dockerfile` 用 `/opt/bbot/bin/pip install --require-hashes -r requirements-bbot.lock`
+      （加 `requirements-bbot-meteorjson.lock`），由镜像构建隐式验证；新增 bbot 依赖的
+      来源与审计结论仍为人工项。release workflow 的二进制构建不安装 bbot。
 - [ ] 容器基础镜像全部按 `@sha256:` digest 固定。
       自动项：`go test ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|...'`。
 - [ ] 新增/升级依赖附来源、commit、diff、维护者与审计结论。人工项。
@@ -65,7 +76,11 @@
 - [ ] 面板默认绑定 loopback；Docker socket 只暴露给 runner 所需的最小范围。
       人工/部署审查项；compose 与文档审查。
 - [ ] 更新检查、OTEL、上下文统计、流量录制均为显式开启；内容采集默认 `NO_CONTENT`。
-      人工审查 + 相关测试；`traffic_capture` 仍见第 7 节第 4 项。
+      现状：更新检查需 `ARTEX_UPDATE_CHECK=1` + URL；OTEL 需 OTLP endpoint；上下文统计需
+      `ARTEX_CONTEXT_TELEMETRY=1`；`traffic_capture` 与 `agent_traffic_binding` 默认 `false`
+      （`server/manager.go` 的 `defaultTrafficCapture` / `defaultAgentTrafficBinding`，缺失或
+      读失败一律按 `false`，见 `TestPutSettingsStoreFailureChangesNothing` 与
+      `TestBoolSettingDefaultsAndReadErrors`）。人工复核项：发布候选上确认没有把默认值改回 `true`。
 - [ ] 构建路径中存在 `NEXT_TELEMETRY_DISABLED=1`。
       release 与 CI 的 workflow 级 env 均设置；Dockerfile 构建阶段也设置。
 - [ ] 全仓库审查没有 `curl | sh`、硬编码凭据、隐藏 API 或绕过审批的路径。
@@ -186,8 +201,11 @@ Go 工具链由 `go.mod` 的 `go 1.26.11` 固定（`go-version-file`）；镜像
 限制（未关闭）：
 
 - 容器镜像只构建 `linux/amd64`。多架构会扩大 matrix，并且 apt 运行期阶段需要 QEMU，另立变更。
-- Dockerfile 内的 apt 软件包没有版本/snapshot 固定；如果两次构建之间 Debian 仓库快照变化，
-  比较会失败并阻止发布，但无法自动消除该来源。
+- 五个 Dockerfile 的 apt 源全部指向同一个 `snapshot.debian.org` 时间戳
+  （`20261227T000000Z`，见各 Dockerfile 的 `sources.list` 段落；仓库内没有 yum/dnf 阶段），
+  因此 apt 拉取的是同一批字节。仍是外部依赖：快照服务下线、变更或丢弃该时间戳时，
+  两次构建会不一致并使 `compare-repro` 失败（不会静默通过），此时必须同时改五个文件的时间戳。
+  apt 包版本由快照内容决定，仓库内没有逐包版本断言。
 - 主镜像内的 npm/Next 构建与二进制包的 Next 构建使用不同的 build ID 来源（镜像阶段拿不到
   `ARTEX_BUILD_VERSION`），只影响镜像与二进制之间的字节一致性，不影响各自的双构建比较。
 - 镜像 build 2 只上传指纹而不是整包 OCI tar；比较值仍是 build 2 计算出的完整 tar SHA-256，
@@ -215,18 +233,24 @@ bash scripts/release/scan-secrets.sh
 
 ## 7. 当前已知阻断项
 
-以下项目在本次重建后仍未关闭，发布前必须处理：
+已在本次变更中关闭（实现已入库，证据由首次 dry-run 产出）：
 
-1. `Dockerfile` 运行期 pip 包缺少 `--require-hashes` 锁文件。
-2. 全局 npm Playwright 组件缺少完整性哈希/锁文件（版本 pin 已有测试，但无完整性哈希）。
-3. apt 软件包未按版本固定。
-4. `traffic_capture` 默认仍为 `true`，尚未改为显式开启。
-5. 新发布流水线尚未在 GitHub Actions 上跑通。首次 `release-gates` push 必须重点观察：
+- `Dockerfile` 运行期 pip 包改为 `requirements-runtime.lock` + `--require-hashes`。
+- 全局 npm Playwright 组件改为 `deploy/playwright/package.json` + `package-lock.json` +
+  `npm ci --ignore-scripts`，并由构建期版本断言逐包校验。
+- apt 源固定到 `snapshot.debian.org/20261227T000000Z`（五个 Dockerfile 同一时间戳）。
+- `traffic_capture` 与 `agent_traffic_binding` 默认值改为 `false`，必须由操作员显式开启。
+
+以下项目仍未关闭，发布前必须处理：
+
+1. 新发布流水线尚未在 GitHub Actions 上跑通（dry-run 尚未产出一份绿色结果）。首次
+   `release-gates` push 必须重点观察：
    镜像双构建（尤其 jepa/torch 与 worker 的 apt 下载）、Syft 对 6 个 OCI archive 的扫描、
    attestation 权限、artifact 体积/磁盘、`gh release create` 的 2 GiB 单文件上限。
-6. 新 CI 门禁尚未跑通：`shellcheck 0.12.0` 对既有脚本的告警、`verify.sh --full` 的时长、
+2. 新 CI 门禁尚未跑通：`shellcheck 0.12.0` 对既有脚本的告警、`verify.sh --full` 的时长、
    gitleaks 允许列表在 CI 全历史扫描下的结果、artifact action v7/v8 的运行时兼容性。
-7. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
-8. 上游差异审查仍是人工门禁，未由流水线证明。
+3. 镜像发布物仅 `linux/amd64`；多架构发布需要单独变更。
+4. 上游差异审查仍是人工门禁，未由流水线证明。
+5. apt 包版本只由快照时间戳间接固定，没有逐包 `=version` 断言。
 
 本次变更没有创建 tag、没有创建 GitHub Release、没有推送任何容器镜像。
