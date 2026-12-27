@@ -587,7 +587,8 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import json; assert json.load(open("/opt/bbot-deps/data/retire/jsrepository-v4.json"))'; \
     retire_py="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.join(os.path.dirname(bbot.__file__), "modules", "retirejs.py"))')"; \
     grep -q '/opt/bbot-deps/data/retire/jsrepository-v4.json' "$retire_py"; \
-    grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml
+    grep -q '/opt/bbot-deps/data/seclists/snmp-communities.txt' /opt/bbot-deps/config/bbot.yml; \
+    for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done
 
 # Strict dry-run of the bbot-recon modules. The run itself must exit 0; the checker
 # fails on Setup soft-failed / Setup hard-failed / [ERRR] / [CRIT] records and on
