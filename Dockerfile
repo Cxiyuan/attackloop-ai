@@ -108,7 +108,9 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git unzip; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
+      git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
     rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
@@ -178,9 +180,17 @@ RUN set -eux; \
 # ---------------------------------------------------------------- runtime ---
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
-# Same fixed snapshot as the tools stage. The sources.list stays in place so any
-# later apt call in this stage reads the same archive state.
+# Same fixed snapshot as the tools stage. Every direct package is pinned to the
+# version that snapshot's Packages indexes list (bookworm main/updates/security);
+# chromium serves bbot's gowitness module and the rest of the additions are
+# Playwright 1.65.1's Debian 12 install-deps set, so `playwright install chromium`
+# runs without --with-deps and resolves nothing at build time.
 RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) SSHPASS="sshpass=1.09-1+b1" ;; \
+      arm64) SSHPASS="sshpass=1.09-1" ;; \
+      *) echo "unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
@@ -189,11 +199,31 @@ RUN set -eux; \
       > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-      arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
-      python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
-      hashcat hydra john ncrack openssh-client ssh-audit sshpass; \
+      ca-certificates=20250419~deb12u2 ripgrep=13.0.0-4+b2 curl=7.88.1-10+deb12u15 \
+      wget=1.21.3-1+deb12u1 vim=2:9.0.1378-2+deb12u2 git=1:2.39.5-0+deb12u3 \
+      jq=1.6-2.1+deb12u3 unzip=6.0-28+deb12u1 xz-utils=5.4.1-1+deb12u2 \
+      dnsutils=1:9.18.49-1~deb12u3 iputils-ping=3:20221126-1+deb12u1 \
+      netcat-openbsd=1.219-1 inetutils-telnet=2:2.4-2+deb12u3 whois=5.5.17 \
+      nmap=7.93+dfsg1-1 arp-scan=1.10.0-2 arping=2.23-1 fping=5.1-1 iproute2=6.1.0-3 \
+      netdiscover=0.10-3 net-tools=2.10-0.1+deb12u2 nfs-common=1:2.6.2-4+deb12u1 \
+      python3-impacket=0.10.0-4 python3-paramiko=2.12.0-2 python3-scapy=2.5.0+dfsg-2 \
+      rpcbind=1.2.6-6+b1 sqlite3=3.40.1-2+deb12u2 xxd=2:9.0.1378-2+deb12u2 \
+      hashcat=6.2.6+ds1-1+b1 hydra=9.4-1 john=1.9.0-2 ncrack=0.7+debian-4 \
+      openssh-client=1:9.2p1-2+deb12u10 ssh-audit=2.5.0-1 \
+      chromium=156.0.8078.159-1~deb12u1 xvfb=2:21.1.7-3+deb12u13 \
+      fonts-noto-color-emoji=2.042-0+deb12u1 fonts-unifont=1:15.0.01-2 \
+      libfontconfig1=2.14.1-4 libfreetype6=2.12.1+dfsg-5+deb12u4 \
+      xfonts-scalable=1:1.0.3-1.3 fonts-liberation=1:1.07.4-11 \
+      fonts-ipafont-gothic=00303-23 fonts-wqy-zenhei=0.9.45-8 \
+      fonts-tlwg-loma-otf=1:0.7.3-1 fonts-freefont-ttf=20120503-10 \
+      libasound2=1.2.8-1+b1 libatk-bridge2.0-0=2.46.0-5 libatk1.0-0=2.46.0-5 \
+      libatspi2.0-0=2.46.0-5 libcairo2=1.16.0-7 libcups2=2.4.2-3+deb12u11 \
+      libdbus-1-3=1.14.10-1~deb12u2 libdrm2=2.4.114-1+b1 libgbm1=22.3.6-1+deb12u2 \
+      libglib2.0-0=2.74.6-2+deb12u9 libnspr4=2:4.35-1 libnss3=2:3.87.1-1+deb12u4 \
+      libpango-1.0-0=1.50.12+ds-1 libx11-6=2:1.8.4-2+deb12u2 libxcb1=1.15-1 \
+      libxcomposite1=1:0.4.5-1 libxdamage1=1:1.1.6-1 libxext6=2:1.3.4-1+b1 \
+      libxfixes3=1:6.0.0-2 libxkbcommon0=1.5.0-1 libxrandr2=2:1.5.2-2+b1 \
+      "$SSHPASS"; \
     rm -rf /var/lib/apt/lists/*
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in

@@ -74,7 +74,8 @@ ARG FRIDA_VERSION=17.23.2
 ARG FRIDA_TOOLS_VERSION=14.11.0
 # Every apt call in this file uses one fixed snapshot.debian.org timestamp
 # (2026-12-27T00:00:00Z) instead of the live mirrors, so a rebuild resolves the same
-# package versions. check-valid-until=no is required for archived Release files.
+# package versions. Direct packages are pinned with pkg=version from that snapshot's
+# Packages indexes; check-valid-until=no is required for archived Release files.
 # The sources.list written here stays in place for the later python3-pip and purge
 # steps.
 RUN set -eux; \
@@ -86,8 +87,11 @@ RUN set -eux; \
       > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps tmux; \
+      bash=5.2.15-2+b13 ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
+      dnsutils=1:9.18.49-1~deb12u3 git=1:2.39.5-0+deb12u3 \
+      iputils-ping=3:20221126-1+deb12u1 jq=1.6-2.1+deb12u3 netcat-openbsd=1.219-1 \
+      nmap=7.93+dfsg1-1 openssh-client=1:9.2p1-2+deb12u10 perl=5.36.0-7+deb12u4 \
+      python3=3.11.2-1+b1 procps=2:4.0.2-3 tmux=3.3a-3; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
@@ -102,7 +106,9 @@ RUN set -eux; \
 # packages are removed afterwards.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends python3-pip python3-setuptools python3-wheel; \
+    apt-get install -y --no-install-recommends \
+      python3-pip=23.0.1+dfsg-1 python3-setuptools=66.1.1-1+deb12u2 \
+      python3-wheel=0.38.4-2; \
     printf '%s\n' \
       "frida==${FRIDA_VERSION} --hash=sha256:ea8acf6013d2cba0d6db73d4759fd37998790f92af86d34a3e49965d390960e9 --hash=sha256:c5b6c28f7c8139c88b4139187b5698e22daf2e551435fbad42904a366a36d326 --hash=sha256:d162e70cff5cf753ff7496e2403ba7608273ae7b7b1a34626b6aa1c2bee72444 --hash=sha256:6754641238c0179b3945069fc00dee26ca0e7a8139e5b3eee69c89eb4c7ecedc" \
       "frida-tools==${FRIDA_TOOLS_VERSION} --hash=sha256:b8c772e59502be43b76df9feccadd5d342b5ca325066dd0c2384e63fa88da921" \
