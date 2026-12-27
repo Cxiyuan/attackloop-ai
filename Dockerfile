@@ -609,20 +609,12 @@ RUN set -eux; \
 # any requested module missing from the ### MODULES ENABLED ### table. HOME is a
 # throwaway dir so bbot's ~/.bbot and the wrapper-merged config never touch /root.
 # DNS is disabled in that throwaway config because a dry-run never resolves the
-# target and the offline RUN must not depend on a resolver. Two modules are
-# therefore not in the list, because bbot 3.1.0's preset.bake() rejects the
-# combination with dns.disable:
-#   * portscan -- it watches DNS_NAME itself;
-#   * gowitness -- bbot adds its "social" dependency, which adds "speculate", which
-#     watches DNS_NAME ("dnsresolve is required by these enabled modules but is
-#     disabled: speculate").
-# Both binaries and their configs are still asserted elsewhere: masscan/medusa by
-# the command -v and version checks, gowitness by the version check and by the
-# chrome_path line in bbot.yml. check-bbot-dns-disabled-modules.py checks the
-# requested modules only, so an implicit dependency like social/speculate is caught
-# here by bbot's own bake() instead.
+# target and the offline RUN must not depend on a resolver. portscan is therefore
+# not in the list: it watches DNS_NAME and bbot 3.1.0's preset.bake() rejects that
+# combination with dns.disable (the masscan binary itself is asserted by the
+# command -v checks). check-bbot-dns-disabled-modules.py enforces this invariant.
 RUN set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,retirejs,fingerprintx,legba,medusa,nuclei; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
@@ -646,7 +638,7 @@ RUN set -eux; \
 # command (construct_command/handle_event), not in setup: the baked paths are
 # asserted by the data RUN instead of by this dry-run.
 RUN --network=none set -eux; \
-    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,retirejs,fingerprintx,legba,medusa,nuclei; \
+    modules=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
