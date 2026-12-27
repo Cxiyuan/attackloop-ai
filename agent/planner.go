@@ -42,6 +42,7 @@ type Planner struct {
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
+	redteam           RedteamRuntime                         // live red-team switch + evidence recorder (nil = off)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
 	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
@@ -129,6 +130,16 @@ func (p *Planner) compactionWindow() int {
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
 func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
+
+// SetRedteamRuntime installs the live red-team switch and evidence recorder. The
+// planner only ever receives the read-only red-team tools and the planning
+// guidance, never an execution tool.
+func (p *Planner) SetRedteamRuntime(rt RedteamRuntime) { p.redteam = rt }
+
+// redteamEnabled reports whether this planner may surface red-team perception.
+func (p *Planner) redteamEnabled() bool {
+	return p.redteam != nil && p.redteam.Enabled() && p.redteam.Recorder() != nil
+}
 
 // Deprecated: shared proxy captures cannot establish the source of a task fact.
 func (p *Planner) SetFactTraffic(FactTrafficLookup) {}
@@ -838,6 +849,10 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), plannerDefaultTools(p.workDir)...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	// Perception only, but the same egress route as the worker.
+	ctx = withRedteamWireContext(ctx, p.redteam)
+	// Read-only red-team perception. The execution tools stay with the worker.
+	base = withRedteamTools(ctx, tsx, base, false)
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
@@ -850,6 +865,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	env := newDataEnvelope()
 	overview, compactView := plannerOverviewData(ctx, tsx)
 	situational := plannerSituationalWithMode(triggers, storeTriggerLookup(ts), overview, env, compactView)
+	situational += redteamSituationalBlock(ctx, tsx)
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -885,6 +901,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystemWithMode(goal, p.workDir, taskDir, compactView)
 	sysBody += plannerSearchNotice(sysBody, tools)
+	sysBody += plannerRedteamBlock(p.redteamEnabled())
 	constraints := ""
 	if p.wantConstraints() {
 		constraints = constraintBlock(ts)

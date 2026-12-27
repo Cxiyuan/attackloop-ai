@@ -415,7 +415,10 @@ func intentSeeksCapability(in *db.Node, r capRef, host string) bool {
 // next-hop rules over the current exploration graph. It never inspects or emits
 // plaintext passwords, and suppresses chains already covered by open intents or
 // closed by a finished one (chainHistory).
-func perceiveUnlockedChains(facts, findings, openIntents []*db.Node, creds []map[string]any, history chainHistory) []UnlockedChain {
+func perceiveUnlockedChains(facts, findings, openIntents []*db.Node, creds []map[string]any, history chainHistory, redteam ...bool) []UnlockedChain {
+	// redteamOn is the operator switch for WAF bypass and GetShell. The variadic
+	// form keeps every existing caller (and test) on the previous behaviour.
+	redteamOn := len(redteam) > 0 && redteam[0]
 	// 1. Credential metadata only (domain + distinct usernames; never touch password).
 	usersByHost := map[string]map[string]bool{}
 	for _, c := range creds {
@@ -773,18 +776,43 @@ func perceiveUnlockedChains(facts, findings, openIntents []*db.Node, creds []map
 	}
 
 	// Rule 7: Upload vulnerability -> execution / polyglot / stored XSS.
+	// With red-team exploitation on, the same lead names the tool that can prove
+	// execution, so the two rules never dispatch duplicate intents.
 	for host, ids := range vulnHosts["upload"] {
-		if hasRCEOnHost(host) || isAlreadyOpen(host, "polyglot", "webshell", "stored xss") {
+		if hasRCEOnHost(host) || isAlreadyOpen(host, "polyglot", "webshell", "stored xss", "getshell") {
 			continue
+		}
+		next := "chain file upload to test extension/MIME bypass, path traversal in filename, SVG/HTML stored XSS, or server-side execution"
+		if redteamOn {
+			next = "chain file upload to reach server-side execution, then prove it with getshell_open (kind=webshell_http) once the uploaded file lands in an executable location; close the session with getshell_close"
 		}
 		chains = append(chains, UnlockedChain{
 			RuleID:          "upload_to_exec_or_xss",
 			Priority:        78,
 			Host:            host,
 			Preconditions:   []string{fmt.Sprintf("vuln_confirmed(upload, %s)", chainHostLabel(host))},
-			NextAction:      "chain file upload to test extension/MIME bypass, path traversal in filename, SVG/HTML stored XSS, or server-side execution",
+			NextAction:      next,
 			EvidenceNodeIDs: ids,
 		})
+	}
+
+	// Rule 7b: confirmed command execution -> a bound foothold. Only with the
+	// red-team switch on: without it no GetShell tool exists.
+	if redteamOn {
+		for host, ids := range vulnHosts["rce"] {
+			if isAlreadyOpen(host, "getshell", "webshell", "foothold", "post-exploitation") {
+				continue
+			}
+			chains = append(chains, UnlockedChain{
+				ID:              "getshell_open@" + chainHostLabel(host),
+				RuleID:          "rce_to_getshell",
+				Priority:        92,
+				Host:            host,
+				Preconditions:   []string{fmt.Sprintf("vuln_confirmed(rce, %s)", chainHostLabel(host))},
+				NextAction:      "open a target-bound session with getshell_open (kind=cmd_http) on the confirmed command injection, prove it with getshell_exec id, and close it with getshell_close",
+				EvidenceNodeIDs: ids,
+			})
+		}
 	}
 
 	// Rule 8: AI / LLM / RAG / MCP surface observed -> indirect prompt injection + OOB proof.

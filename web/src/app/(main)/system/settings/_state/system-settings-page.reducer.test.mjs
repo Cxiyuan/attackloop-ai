@@ -6,6 +6,8 @@ const reduce = (actions, state = initialSystemSettingsPageState) => actions.redu
 
 const settings = {
   traffic_capture: true,
+  // Red-team exploitation is off unless the server says otherwise.
+  redteam_exploitation_enabled: false,
   agent_traffic_binding: false,
   web_search_enabled: true,
   web_search_backend: "tavily",
@@ -81,4 +83,25 @@ test("an unsaved global proxy edit survives settings changes until it is saved",
   const saved = reduce([{ type: "globalProxySaved", value: "__masked__" }], reloaded);
   assert.equal(saved.globalProxyDirty, false);
   assert.equal(saved.globalProxy, "__masked__");
+});
+
+test("red-team exploitation defaults to off and follows the server", () => {
+  assert.equal(initialSystemSettingsPageState.switches.redteamExploitation, false);
+  const loaded = reduce([{ type: "settingsLoaded", settings: { ...settings, redteam_exploitation_enabled: true } }]);
+  assert.equal(loaded.switches.redteamExploitation, true);
+  const off = reduce([{ type: "settingsLoaded", settings }], loaded);
+  assert.equal(off.switches.redteamExploitation, false);
+  // An unrelated save never turns it on: the switch only follows its own field.
+  const untouched = reduce([{ type: "settingsLoaded", settings: { ...settings, traffic_capture: false } }]);
+  assert.equal(untouched.switches.redteamExploitation, false);
+});
+
+test("switchChanged toggles the red-team switch optimistically", () => {
+  const on = reduce([{ type: "switchChanged", key: "redteamExploitation", value: true }]);
+  assert.equal(on.switches.redteamExploitation, true);
+  // The revert path used when the save fails.
+  const reverted = reduce([{ type: "switchChanged", key: "redteamExploitation", value: false }], on);
+  assert.equal(reverted.switches.redteamExploitation, false);
+  // Traffic capture and the red-team switch are independent.
+  assert.equal(on.switches.trafficCapture, false);
 });

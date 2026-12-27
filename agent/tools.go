@@ -590,6 +590,13 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 
 func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
 	out := t.overviewTaskFields(ctx)
+	// Red-team perception: only while the operator switch is on, and only for the
+	// planner. It carries no tokens, command text or response bodies.
+	if planning {
+		if rt := redteamOverview(ctx, t); len(rt) > 0 {
+			out["redteam"] = rt
+		}
+	}
 	if ready, err := t.ts.CountReadyIntents(); err == nil {
 		out["frontier_ready"] = ready
 	}
@@ -729,7 +736,7 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 			chainFacts = t.withOlderCapabilities(factNodes)
 		}
 		history := chainHistory{intents: all, yieldsOf: yieldsOf}
-		chains := perceiveUnlockedChains(chainFacts, vulnNodes, activeIntents, credsMeta, history)
+		chains := perceiveUnlockedChains(chainFacts, vulnNodes, activeIntents, credsMeta, history, RedteamEnabledFrom(ctx))
 		chains = append(chains, variantSweeps(chainFacts, vulnNodes, activeIntents, history, maxUnlockedChains-len(chains),
 			func() []sweepRoute { return collectSweepRoutes(t.as, t.taskID) })...)
 		if len(chains) > 0 {
@@ -1843,6 +1850,15 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 func (t *ToolSet) validateGoalEvidenceNode(ctx context.Context, goal int64, evidenceNode *db.Node) (string, *db.FindingProofFence) {
 	ev := evidenceNode.ID
 	var fence *db.FindingProofFence
+	// A foothold fact is written by getshell_open, not by record_fact, so it has no
+	// fact provenance to check. It is validated against the live session store
+	// instead, which is the authoritative record that a command still runs.
+	if evidenceNode.Kind == db.KindFact && t.isFootholdFact(evidenceNode) {
+		if reason := t.footholdEvidenceRefusal(ctx, goal, evidenceNode); reason != "" {
+			return reason, nil
+		}
+		return "", nil
+	}
 	if evidenceNode.Kind == db.KindFact {
 		var fp map[string]any
 		_ = json.Unmarshal(evidenceNode.Payload, &fp)
@@ -1944,6 +1960,67 @@ func (t *ToolSet) validateGoalEvidenceNode(ctx context.Context, goal int64, evid
 		fence = &db.FindingProofFence{FindingID: check.FindingID, EvidenceVersion: check.EvidenceVersion}
 	}
 	return "", fence
+}
+
+// isFootholdFact reports whether the node is a tool-written foothold fact.
+func (t *ToolSet) isFootholdFact(n *db.Node) bool {
+	if n == nil {
+		return false
+	}
+	var p struct {
+		Subtype string `json:"subtype"`
+	}
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return false
+	}
+	return strings.TrimSpace(p.Subtype) == db.FactSubtypeFoothold
+}
+
+// footholdEvidenceRefusal decides whether a foothold fact proves a goal. The answer
+// comes from the session store, never from the payload: a fact whose session is
+// gone, closed, stale or expired proves nothing, and so does one whose
+// execute_command capability is no longer held.
+func (t *ToolSet) footholdEvidenceRefusal(ctx context.Context, goal int64, node *db.Node) string {
+	refuse := func(why string) string {
+		return fmt.Sprintf("prove_goal refused: foothold fact %d cannot prove goal %d (%s). Goal %d stays open: prove it with a live session from getshell_open that is still active, verified and inside the task scope.", node.ID, goal, why, goal)
+	}
+	var p struct {
+		SessionID int64  `json:"session_id"`
+		State     string `json:"state"`
+	}
+	if err := json.Unmarshal(node.Payload, &p); err != nil || p.SessionID <= 0 {
+		return refuse("the fact names no session")
+	}
+	if t == nil || t.ts == nil {
+		return refuse("the session store is unavailable, so a foothold cannot be verified")
+	}
+	handle := t.ts.DB()
+	if handle == nil {
+		return refuse("the session store is unavailable, so a foothold cannot be verified")
+	}
+	sess, err := handle.GetRedteamSession(ctx, p.SessionID)
+	if err != nil || sess == nil {
+		return refuse("session " + strconv.FormatInt(p.SessionID, 10) + " no longer exists")
+	}
+	if sess.ExplorationID != t.ts.ID() {
+		return refuse("the session belongs to another task")
+	}
+	if sess.State != db.RedteamStateActive {
+		return refuse("the session is " + sess.State)
+	}
+	if sess.VerifiedAt == nil {
+		return refuse("the session was never verified")
+	}
+	if !sess.ExpiresAt.IsZero() && time.Now().After(sess.ExpiresAt) {
+		return refuse("the session expired")
+	}
+	if !redteamSessionInScope(ctx, sess.URL) {
+		return refuse("the session host is outside the task scope")
+	}
+	if !t.heldCommandHolders()[fmt.Sprintf("foothold:%d", sess.ID)] {
+		return refuse("no held execute_command capability is recorded for the session")
+	}
+	return ""
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {

@@ -272,6 +272,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
+	// Settle the task's GetShell sessions before any of its data is removed: once
+	// the rows are gone an orphan session could no longer be explained, and a
+	// webshell would be left on the target with nothing pointing at it.
+	s.redteamSettleTaskBeforeRemoval(r.Context(), id)
 	if err := s.releaseTaskSandbox(r.Context(), id); err != nil {
 		slog.Warn("[task-delete] sandbox cleanup failed", "task_id", id, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, "sandbox cleanup failed; retry task deletion when the runner is available")
@@ -288,6 +292,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			delete(s.taskAgents, id)
 			s.taskAgentMu.Unlock()
 			deleted = true
+			s.dropRedteamSessionRows(id)
 			writeCommittedTaskDelete(w, result, err)
 			return
 		}
@@ -302,7 +307,22 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
 	deleted = true
+	s.dropRedteamSessionRows(id)
 	writeJSON(w, 200, result)
+}
+
+// dropRedteamSessionRows removes a deleted task's session rows. Call it only
+// after the task itself is gone: the settlement already wrote the residue note to
+// the server log, which is the audit that survives the task.
+func (s *Server) dropRedteamSessionRows(taskID string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := s.m.pg.DeleteRedteamSessionsForTask(ctx, taskID); err != nil {
+		slog.Warn("[redteam] session rows of a deleted task could not be removed", "task", taskID, "err", err)
+	}
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {

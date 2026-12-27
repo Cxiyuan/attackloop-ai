@@ -1108,6 +1108,15 @@ export interface TrafficHost {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  /**
+   * Red-team exploitation (WAF bypass + GetShell). Off by default. When on, a
+   * worker gains waf_profile / waf_bypass / getshell_open / getshell_exec /
+   * getshell_close, and a planner gains the read-only waf_profile_list /
+   * getshell_list. WAF and GetShell actions record their requests and responses
+   * as evidence of the current task (locally, auditable) without turning on
+   * global traffic capture. Turning it off revokes the tools immediately.
+   */
+  redteam_exploitation_enabled: boolean;
   // PUT response only, when traffic_capture was sent: whether the browser MCP row took the change
   // ("skipped": there is no browser row). The flag is saved either way.
   browser_sync?: "ok" | "failed" | "skipped";

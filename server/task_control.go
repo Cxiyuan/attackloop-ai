@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -149,6 +150,153 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 // Target-health uses it to revalidate its outage and execution generation at
 // the final control boundary.
 func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
+	out, err := s.applyTaskControlInner(t, action, pauseCause, check)
+	if err == nil && t != nil && action == "pause" {
+		// A GetShell session is state on the target, so a pause settles it. The
+		// settle runs off the control path: a batch pause must not wait ten seconds
+		// per task, and the residue note reaches the operator log either way.
+		// "stop" is not an action of this API (see controlTask); "delete" and
+		// "archive" settle synchronously before the task data is removed.
+		go s.redteamCleanupTask(t.ID)
+	}
+	return out, err
+}
+
+// redteamStaleTaskSessions marks a task's active sessions stale. A resumed task
+// must open a fresh foothold; an old session may still be closed and cleaned.
+func (s *Server) redteamStaleTaskSessions(taskID string) {
+	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	// A failed stale-marking would let a resumed task reuse the previous run's
+	// foothold, so retry once and put the failure in front of the operator.
+	var (
+		n   int64
+		err error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		n, err = agent.RedteamStaleTaskSessions(ctx, s.m.pg, taskID)
+		cancel()
+		if err == nil {
+			break
+		}
+		slog.Warn("[redteam] resumed task's sessions could not be marked stale", "task", taskID, "attempt", attempt+1, "err", err)
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err != nil {
+		s.redteamOperatorLog(context.Background(), fmt.Sprintf(
+			"task %s resumed but its GetShell sessions could not be marked stale (%v): an old session may still answer getshell_exec. Close it with getshell_close",
+			taskID, err))
+		return
+	}
+	if n > 0 {
+		slog.Info("[redteam] resumed task", "task", taskID, "stale_sessions", n)
+	}
+}
+
+// redteamCleanupTask settles the task's sessions on a detached context. It runs
+// whatever the exploitation switch says now: a session that exists is state on
+// the target and must be settled. The task's own scope context is used for the
+// teardown request; when it is unavailable the session is recorded as
+// cleanup_failed with an operator-visible residue note instead of a claim that it
+// was cleaned.
+func (s *Server) redteamCleanupTask(taskID string) {
+	_, _, _ = s.redteamSettleTask(context.Background(), taskID, false)
+}
+
+// redteamSettleTaskBeforeRemoval settles the task's sessions before its data is
+// deleted or archived. It is synchronous on purpose: once the task rows are
+// gone, an orphan session row could no longer be explained or cleaned.
+func (s *Server) redteamSettleTaskBeforeRemoval(ctx context.Context, taskID string) {
+	_, _, _ = s.redteamSettleTask(ctx, taskID, true)
+}
+
+// redteamSettleBudget bounds one task's settlement. A variable so a test can
+// shorten it instead of waiting ten seconds.
+var redteamSettleBudget = 10 * time.Second
+
+// redteamSettleTask settles every active session of one task and reports the
+// counts. It never depends on the exploitation switch: a session that exists is
+// state on the target.
+func (s *Server) redteamSettleTask(parent context.Context, taskID string, beforeRemoval bool) (closed, failed int, note string) {
+	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(taskID) == "" {
+		return 0, 0, ""
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+	defer cancel()
+	if s.engine != nil {
+		ctx = s.engine.withTaskSandbox(ctx, taskID)
+	}
+	// Target traffic follows the operator's global egress proxy here too, exactly
+	// as the agent's wire tools do.
+	ctx = agent.WithWireUpstreamProxy(ctx, s.m.GlobalProxy())
+	var rec agent.WireRecorder
+	if s.m.traffic != nil {
+		rec = s.m.traffic
+	}
+	closed, failed, note = agent.RedteamSettleTask(ctx, s.m.pg, rec, taskID, redteamSettleBudget)
+	if failed == 0 && note == "" {
+		return closed, failed, ""
+	}
+	slog.Warn("[redteam] task session settlement incomplete", "task", taskID, "closed", closed, "failed", failed, "before_removal", beforeRemoval, "note", note)
+	// The settlement budget is spent by now, so the operator-visible line gets its own
+	// short context: a residue that only reaches the process log is not visible.
+	logCtx, cancelLog := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelLog()
+	s.redteamOperatorLog(logCtx, fmt.Sprintf("task %s: %s", taskID, note))
+	return closed, failed, note
+}
+
+// redteamOperatorLog writes one line the operator can see (the server log stream
+// and the logs page), and mirrors it to the process log.
+func (s *Server) redteamOperatorLog(ctx context.Context, text string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	slog.Warn("[redteam] " + text)
+	if _, err := s.m.pg.InsertLogContext(ctx, "warn", "redteam", text); err != nil {
+		slog.Warn("[redteam] operator log line could not be written", "err", err, "text", text)
+	}
+}
+
+// redteamShutdownSettlement settles every active session after the switch went
+// off. The tools are gone from that moment, so this is the operator's only
+// automatic cleanup path. It runs in the background (a slow target must not hold
+// the settings response), and it announces itself and its result in the operator
+// log so a background run is never silent.
+func (s *Server) redteamShutdownSettlement() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.redteamOperatorLog(ctx, "switch off: settling every active GetShell session")
+	taskIDs, err := s.m.pg.RedteamTasksWithActiveSessions(ctx)
+	if err != nil {
+		s.redteamOperatorLog(ctx, "switch off: the active GetShell sessions could not be listed: "+err.Error())
+		return
+	}
+	if len(taskIDs) == 0 {
+		s.redteamOperatorLog(ctx, "switch off: no active GetShell session to settle")
+		return
+	}
+	closed, failed := 0, 0
+	for _, id := range taskIDs {
+		c, f, _ := s.redteamSettleTask(ctx, id, false)
+		closed += c
+		failed += f
+	}
+	// The summary gets its own context: the outer one may have been spent on slow
+	// targets, and a background run must not end silently.
+	summaryCtx, cancelSummary := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSummary()
+	s.redteamOperatorLog(summaryCtx, fmt.Sprintf(
+		"switch off: settled %d session(s) across %d task(s); %d could not be cleaned and need the operator",
+		closed, len(taskIDs), failed))
+}
+
+func (s *Server) applyTaskControlInner(t *Task, action string, pauseCause error, check func() error) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -254,6 +402,10 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 			s.engine.ResumePlanning(t)
 			s.engine.decInflight(t.ID)
 		}
+		// A resume never revives an old foothold: the target may have rebooted, the
+		// shell may be gone, and the operator approved a new run, not the old state.
+		// The sessions are marked stale (they can still be closed and cleaned).
+		s.redteamStaleTaskSessions(t.ID)
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 	case "resume_planning":

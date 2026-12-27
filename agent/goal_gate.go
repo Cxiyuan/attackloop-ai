@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/Autumn-27/artex/db"
@@ -78,6 +79,23 @@ const (
 	capabilityOutput = `\buid=\d+\(|\bflag\{`
 )
 
+// rceGoalRe matches a goal that asks for command execution on the target. It is
+// a narrower read of capabilityGoalRe: flags, credentials and data dumps are not
+// a shell.
+var rceGoalRe = regexp.MustCompile(`(?i)\b(?:` +
+	`rce|(?:code|command) execution|execut\w+ (?:(?:arbitrary|os|system|remote|shell) )*(?:code|commands?)` +
+	`|getshell|webshell|(?:reverse|web|root|system|interactive) shell|shell (?:access|on)` +
+	`|(?:get|gain|obtain|pop|spawn|open) (?:an? |the )?shell` +
+	`)\b`)
+
+// isRCEGoal reports whether text asks for command execution on the target.
+func isRCEGoal(text string) bool {
+	if !isCapabilityGoal(text) {
+		return false
+	}
+	return rceGoalRe.MatchString(flattenGoal(text))
+}
+
 // validateGoalProof is validateGoalEvidenceNode plus the check of what the
 // evidence says against what the goal asks for.
 func (t *ToolSet) validateGoalProof(ctx context.Context, goal, evidence *db.Node) (string, *db.FindingProofFence) {
@@ -85,7 +103,107 @@ func (t *ToolSet) validateGoalProof(ctx context.Context, goal, evidence *db.Node
 	if reason == "" {
 		reason = capabilityGoalRefusal(goal, evidence)
 	}
+	if reason == "" {
+		reason = t.footholdGoalRefusal(ctx, goal)
+	}
 	return reason, fence
+}
+
+// footholdGoalRefusal refuses a command-execution goal that no live foothold
+// proves. It applies while the red-team switch is on: that is when getshell_open
+// exists, so it is also when a structured session — not text — is the only
+// accepted proof. With the switch off there is no GetShell tool, and the existing
+// evidence rules stand.
+//
+// The check is keyed on the switch alone, never on RedteamEnabledFrom: that
+// helper also requires a working recorder, so a switch that is on while evidence
+// storage is broken would otherwise skip the strict check and let text prove a
+// shell — exactly when every tool fails closed.
+func (t *ToolSet) footholdGoalRefusal(ctx context.Context, goal *db.Node) string {
+	rt := RedteamRuntimeFrom(ctx)
+	if rt == nil || !rt.Enabled() {
+		return ""
+	}
+	var g struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(goal.Payload, &g)
+	if !isRCEGoal(g.Text) {
+		return ""
+	}
+	const hint = " Only a verified foothold from getshell_open proves it: text, a bypass candidate, a reflected parameter or a successful upload does not."
+	if t == nil || t.ts == nil {
+		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution, red-team exploitation is on, and the foothold checker is unavailable (no exploration graph), so nothing can prove it.", goal.ID) + hint
+	}
+	if rt.Recorder() == nil {
+		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution, red-team exploitation is on, but task evidence storage is unavailable, so no foothold can be verified.", goal.ID) + hint
+	}
+	if ok, why := t.hasLiveFoothold(ctx); !ok {
+		return fmt.Sprintf("prove_goal refused: goal %d asks for command execution and %s.", goal.ID, why) + hint
+	}
+	return ""
+}
+
+// hasLiveFoothold reports whether the task holds a foothold that can still run
+// commands: active, verified, unexpired, inside the declared scope, and backed
+// by a held execute_command capability that names that session.
+func (t *ToolSet) hasLiveFoothold(ctx context.Context) (bool, string) {
+	sessions, err := t.ts.RedteamSessions(ctx, []string{db.RedteamStateActive}, 50)
+	if err != nil {
+		return false, "the GetShell sessions of this task cannot be read"
+	}
+	if len(sessions) == 0 {
+		return false, "no active GetShell session exists"
+	}
+	holders := t.heldCommandHolders()
+	if len(holders) == 0 {
+		return false, "no held execute_command capability was recorded"
+	}
+	now := time.Now()
+	for _, sess := range sessions {
+		if sess.VerifiedAt == nil {
+			continue
+		}
+		if !sess.ExpiresAt.IsZero() && now.After(sess.ExpiresAt) {
+			continue
+		}
+		if !redteamSessionInScope(ctx, sess.URL) {
+			continue
+		}
+		if holders[fmt.Sprintf("foothold:%d", sess.ID)] {
+			return true, ""
+		}
+	}
+	return false, "no active, verified, unexpired session inside the task scope has a held execute_command capability"
+}
+
+// heldCommandHolders lists the holders of a verified, held execute_command
+// capability.
+func (t *ToolSet) heldCommandHolders() map[string]bool {
+	nodes, err := t.ts.FactsBySubtype(db.FactSubtypeCapability)
+	if err != nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, n := range nodes {
+		if isInactiveChainNode(n) {
+			continue
+		}
+		var p struct {
+			Status   string `json:"status"`
+			Verb     string `json:"verb"`
+			Holder   string `json:"holder"`
+			Verified bool   `json:"verified"`
+		}
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		if p.Status != "held" || p.Verb != "execute_command" || !p.Verified || p.Holder == "" {
+			continue
+		}
+		out[p.Holder] = true
+	}
+	return out
 }
 
 // capabilityGoalRefusal returns why this evidence does not show the capability

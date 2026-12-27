@@ -847,6 +847,41 @@ func (r liveWireRuntime) UpstreamProxy() string {
 	return r.s.m.GlobalProxy()
 }
 
+// liveRedteamRuntime is the red-team side of a task run: the operator switch and
+// a task-level evidence recorder.
+//
+// Recorder deliberately ignores TrafficEnabled: red-team evidence is written to
+// the task's traffic store even while global capture is off, because the
+// operator enabled this capability explicitly. Enabled() is read on every tool
+// call, so switching the setting off revokes the tools mid-run.
+type liveRedteamRuntime struct{ s *Server }
+
+func (r liveRedteamRuntime) Enabled() bool {
+	if r.s == nil || r.s.m == nil {
+		return false
+	}
+	return r.s.m.RedteamExploitationEnabled()
+}
+
+// UpstreamProxy is the operator's global egress proxy for all target traffic.
+// Red-team requests follow it even while global traffic capture is off.
+func (r liveRedteamRuntime) UpstreamProxy() string {
+	if r.s == nil || r.s.m == nil {
+		return ""
+	}
+	return r.s.m.GlobalProxy()
+}
+
+func (r liveRedteamRuntime) Recorder() agent.WireRecorder {
+	if r.s == nil || r.s.m == nil || r.s.m.traffic == nil {
+		return nil
+	}
+	if !r.s.m.RedteamExploitationEnabled() {
+		return nil
+	}
+	return r.s.m.traffic
+}
+
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	s.taskAgentMu.Lock()
 	defer s.taskAgentMu.Unlock()
@@ -875,6 +910,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 			wk.SetWireRuntime(liveWireRuntime{s: s})
 		}
 	}
+	// Red-team exploitation is independent of global traffic capture: the live
+	// runtime re-checks the operator switch on every tool call.
+	wk.SetRedteamRuntime(liveRedteamRuntime{s: s})
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // operation-constraint injection into the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
@@ -894,6 +932,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetProxyStacks(s.taskProxyStacks)              // field-aware passive proxy-stack topology on declared scope assets
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	pl.SetRedteamRuntime(liveRedteamRuntime{s: s}) // read-only red-team perception
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // operation-constraint injection into the planner (configurable, on by default)
 	// cold-digest §7: background compaction of cold nodes. This per-task planner set

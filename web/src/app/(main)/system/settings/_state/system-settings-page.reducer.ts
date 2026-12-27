@@ -4,6 +4,8 @@ import type { Settings } from "@/lib/types";
 /** On/off switches that save immediately (optimistic, reverted on failure). */
 export type SettingsSwitches = {
   trafficCapture: boolean;
+  /** Red-team exploitation (WAF bypass + GetShell), off by default. */
+  redteamExploitation: boolean;
   agentTrafficBinding: boolean;
   /** Operation constraint injection scope (both on by default). */
   injectPlanner: boolean;
@@ -65,6 +67,7 @@ export type SystemSettingsPageAction =
 export const initialSystemSettingsPageState: SystemSettingsPageState = {
   switches: {
     trafficCapture: false,
+    redteamExploitation: false,
     agentTrafficBinding: false,
     injectPlanner: true,
     injectWorker: true,
@@ -95,6 +98,7 @@ function applySettings(state: SystemSettingsPageState, s: Settings): SystemSetti
     "switches",
     mergePatch(state.switches, {
       trafficCapture: !!s.traffic_capture,
+      redteamExploitation: !!s.redteam_exploitation_enabled,
       agentTrafficBinding: !!s.agent_traffic_binding,
       injectPlanner: s.constraints_inject_planner !== false,
       injectWorker: s.constraints_inject_worker !== false,

@@ -4881,28 +4881,29 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	limits := notifyLimits(s.m.pg)
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"traffic_retention_days":   trafficRetentionDays(s.m.pg),
-		"agent_traffic_binding":    boolSettingOrFailClosed(s.m.pg, settingAgentTrafficBinding, defaultAgentTrafficBinding),
-		"triage_profile_id":        s.triageProfileID(),
-		"triage_min_confidence":    s.triageMinConfidence(),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"keenable_key_set":         strings.TrimSpace(keenableKey) != "",
-		"web_search_proxy":         maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
-		"web_search_proxy_set":     proxy != "",
-		"global_proxy":             maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
-		"global_proxy_set":         globalProxy != "",
-		"global_proxy_pool_entry":  poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
-		"proxy_check_url":          maskedSecret(proxyCheckURL), // echo URL for the pool health check, masked when set (a path or query can hold a token), "" = reachability only
-		"proxy_check_url_set":      proxyCheckURL != "",
-		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
-		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
-		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
-		"task_concurrency_limit":   concLimit,                   // max simultaneously running tasks (default 5 when enabled)
+		"traffic_capture":              s.m.TrafficEnabled(),
+		"redteam_exploitation_enabled": s.m.RedteamExploitationEnabled(),
+		"traffic_retention_days":       trafficRetentionDays(s.m.pg),
+		"agent_traffic_binding":        boolSettingOrFailClosed(s.m.pg, settingAgentTrafficBinding, defaultAgentTrafficBinding),
+		"triage_profile_id":            s.triageProfileID(),
+		"triage_min_confidence":        s.triageMinConfidence(),
+		"llm_record":                   s.m.LLMRecordEnabled(),
+		"web_search_enabled":           on,
+		"web_search_backend":           backend,
+		"brave_key_set":                strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":               strings.TrimSpace(tavilyKey) != "",
+		"keenable_key_set":             strings.TrimSpace(keenableKey) != "",
+		"web_search_proxy":             maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
+		"web_search_proxy_set":         proxy != "",
+		"global_proxy":                 maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
+		"global_proxy_set":             globalProxy != "",
+		"global_proxy_pool_entry":      poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
+		"proxy_check_url":              maskedSecret(proxyCheckURL), // echo URL for the pool health check, masked when set (a path or query can hold a token), "" = reachability only
+		"proxy_check_url_set":          proxyCheckURL != "",
+		"python_interpreter":           strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
+		"workers":                      s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
+		"task_concurrency_enabled":     concOn,                      // task concurrency cap switch (default off)
+		"task_concurrency_limit":       concLimit,                   // max simultaneously running tasks (default 5 when enabled)
 		// LLM failover pool. Default off; when on, agents on the global active profile automatically
 		// switch to the next profile when the current one is unavailable. bind_fallback only matters when the pool is on (default off).
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -4965,7 +4966,11 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
+		TrafficCapture *bool `json:"traffic_capture"`
+		// Red-team exploitation (WAF bypass + GetShell). Off by default; the
+		// evidence a run produces is recorded per task, independent of
+		// traffic_capture, and the tools are revoked as soon as this is false.
+		RedteamExploitation *bool `json:"redteam_exploitation_enabled"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
 		// Traffic retention window in days; 0 keeps recorded traffic forever.
 		TrafficRetentionDays *int  `json:"traffic_retention_days"`
@@ -5151,7 +5156,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	update := settingsUpdate{
 		values: values, concurrencyOn: req.ConcurrencyEnabled, concurrencyLimit: req.ConcurrencyLimit,
 		llmRecord: req.LLMRecord, trafficCapture: req.TrafficCapture, globalProxy: req.GlobalProxy,
-		webSearchOn: req.WebSearchEnabled, webSearchBackend: req.WebSearchBackend, webSearchProxy: req.WebSearchProxy,
+		redteamExploitation: req.RedteamExploitation,
+		webSearchOn:         req.WebSearchEnabled, webSearchBackend: req.WebSearchBackend, webSearchProxy: req.WebSearchProxy,
 		braveKey: req.BraveKey, tavilyKey: req.TavilyKey, keenableKey: req.KeenableKey,
 	}
 	if req.NoiseProfile != nil {
@@ -5168,6 +5174,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if req.RedteamExploitation != nil && !*req.RedteamExploitation {
+		// Turning the switch off revokes the tools immediately, so the operator can
+		// no longer close a session through them: settle every active session here
+		// and record what could not be cleaned. Runs off the request path so a slow
+		// target cannot hold the settings response.
+		go s.redteamShutdownSettlement()
+	}
 	if req.TriageMinConfidence != nil {
 		s.applyTriageThreshold()
 	}
@@ -5182,7 +5195,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.invalidateProfileAgents()
 	}
 	// The provider chain, capture-off egress and web search are baked into agents at build time.
-	changed := poolChanged || req.TrafficCapture != nil || req.GlobalProxy != nil ||
+	changed := poolChanged || req.TrafficCapture != nil || req.RedteamExploitation != nil || req.GlobalProxy != nil ||
 		req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.WebSearchProxy != nil ||
 		req.BraveKey != nil || req.TavilyKey != nil || req.KeenableKey != nil
 	if changed {

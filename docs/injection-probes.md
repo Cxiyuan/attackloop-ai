@@ -116,3 +116,17 @@ accepts the requests acts on them: use an object of your own.
 - `POST`, `PUT`, `PATCH`, `DELETE` and `GET` routes that change something need
   `allow_mutations`, since every probe repeats them.
 - Logout routes, method overrides and another `Host` are refused: use `RawHTTP`.
+
+## Beyond proof of concept: impact, not detection
+
+These tools decide whether an input is injectable. They do not read or change
+data beyond the smallest value that proves the mechanism, and they never prove
+that a command ran on the target.
+
+When the operator enables red-team exploitation (`redteam_exploitation_enabled`,
+off by default) the semantic oracles described here are reused as the proof gate
+for WAF bypass: a `waf_bypass` candidate is only `semantic_verified=true` when
+an oracle reports `confirmed` under the same transform. A command that actually
+runs is proven separately, with the marker oracle of `getshell_open`, which
+needs two different nonces and a token computed on the target. See
+[redteam-exploitation.md](redteam-exploitation.md).

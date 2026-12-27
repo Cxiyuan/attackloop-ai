@@ -399,6 +399,7 @@ type Manager struct {
 	tasks         map[string]*Task
 	active        string
 	trafficOn     bool // traffic capture switch (defaultTrafficCapture; settings.traffic_capture)
+	redteamOn     bool // red-team exploitation switch, off by default (settings.redteam_exploitation_enabled)
 	llmRecOn      bool // LLM recording switch (off by default; settings.llm_record)
 	// Web search switch and source (off by default; settings.web_search_*). brave-free needs braveKey; tavily needs tavilyKey;
 	// keenable works keyless or with keenableKey.
@@ -445,7 +446,10 @@ func (m *Manager) notifyTerminal(taskID string) {
 
 // Settings keys the UI toggles at runtime.
 const (
-	settingTrafficCapture      = "traffic_capture"
+	settingTrafficCapture = "traffic_capture"
+	// settingRedteamExploitation gates the WAF-bypass and GetShell tools. Off by
+	// default and fail-closed: a missing, unreadable or invalid value is false.
+	settingRedteamExploitation = "redteam_exploitation_enabled"
 	settingAgentTrafficBinding = "agent_traffic_binding"
 	settingWebSearchOn         = "web_search_enabled"
 	settingWebSearchBackend    = "web_search_backend"
@@ -504,6 +508,10 @@ const (
 const (
 	defaultTrafficCapture      = true
 	defaultAgentTrafficBinding = true
+
+	// defaultRedteamExploitation is off: the capability that sends state-changing
+	// requests to a target is opt-in, per installation, by the operator.
+	defaultRedteamExploitation = false
 )
 
 // ConcurrencyLimit returns whether the simultaneous-running-task cap is enabled and
@@ -732,6 +740,32 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = boolSettingOrFailClosed(pg, settingTrafficCapture, defaultTrafficCapture)
+	m.redteamOn = boolSettingOrFailClosed(pg, settingRedteamExploitation, defaultRedteamExploitation)
+	// A restart never resumes a foothold: every active GetShell session is marked
+	// stale, not only the expired ones. The shell may be gone and the run that
+	// opened it no longer exists; a stale session can still be closed and cleaned.
+	// A restart must not leave an executable foothold behind, so the scan is retried
+	// once; a failure is logged loudly because the sessions stay active until it
+	// succeeds.
+	var (
+		staleScanned int64
+		staleErr     error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		staleScanned, staleErr = agent.RedteamStaleSessionsOnStartup(context.Background(), pg)
+		if staleErr == nil {
+			break
+		}
+		log.Printf("[redteam] startup session scan failed (attempt %d): %v", attempt+1, staleErr)
+		time.Sleep(200 * time.Millisecond)
+	}
+	if staleErr != nil {
+		log.Printf("[redteam] WARNING: active GetShell sessions could not be marked stale; they may still answer getshell_exec until closed")
+		_, _ = pg.InsertLogContext(context.Background(), "error", "redteam",
+			"startup: active GetShell sessions could not be marked stale; they may still answer getshell_exec until closed")
+	} else if staleScanned > 0 {
+		log.Printf("[redteam] %d active GetShell session(s) marked stale at startup", staleScanned)
+	}
 	if m.traffic != nil {
 		m.traffic.BashLoopGuard().SetCaptureEnabled(m.trafficOn)
 		m.traffic.SetTaskLogins(taskLogins(pg))
@@ -783,6 +817,16 @@ func (m *Manager) TrafficEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.trafficOn
+}
+
+// RedteamExploitationEnabled reports whether the WAF-bypass and GetShell tools
+// are enabled (off by default; settings.redteam_exploitation_enabled). The value
+// is read from the in-memory cache, so an unreadable store fails closed to false
+// at startup and a save applies immediately.
+func (m *Manager) RedteamExploitationEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.redteamOn
 }
 
 // SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must
@@ -897,19 +941,20 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, kee
 // rows without an in-memory copy; each other field is saved and then applied.
 // nil = unchanged: the row is not written, so a concurrent save of it is kept.
 type settingsUpdate struct {
-	values           map[string]string
-	concurrencyOn    *bool
-	concurrencyLimit *int
-	noise            *egress.Profile
-	llmRecord        *bool
-	trafficCapture   *bool
-	globalProxy      *string // validated by the caller, see SetGlobalProxy
-	webSearchOn      *bool
-	webSearchBackend *string
-	braveKey         *string
-	tavilyKey        *string
-	keenableKey      *string
-	webSearchProxy   *string
+	values              map[string]string
+	concurrencyOn       *bool
+	concurrencyLimit    *int
+	noise               *egress.Profile
+	llmRecord           *bool
+	trafficCapture      *bool
+	redteamExploitation *bool
+	globalProxy         *string // validated by the caller, see SetGlobalProxy
+	webSearchOn         *bool
+	webSearchBackend    *string
+	braveKey            *string
+	tavilyKey           *string
+	keenableKey         *string
+	webSearchProxy      *string
 }
 
 // settingsBeforeSaveLockHook is an optional test hook invoked in saveSettings
@@ -928,7 +973,8 @@ func (m *Manager) saveSettings(ctx context.Context, u settingsUpdate) (browserSy
 	}
 	for key, v := range map[string]*bool{
 		settingLLMRecord: u.llmRecord, settingTrafficCapture: u.trafficCapture, settingWebSearchOn: u.webSearchOn,
-		settingConcurrencyOn: u.concurrencyOn,
+		settingRedteamExploitation: u.redteamExploitation,
+		settingConcurrencyOn:       u.concurrencyOn,
 	} {
 		if v != nil {
 			values[key] = strconv.FormatBool(*v)
@@ -976,6 +1022,7 @@ func (m *Manager) saveSettings(ctx context.Context, u settingsUpdate) (browserSy
 	m.mu.Lock()
 	setIfPresent(&m.llmRecOn, u.llmRecord)
 	setIfPresent(&m.trafficOn, u.trafficCapture)
+	setIfPresent(&m.redteamOn, u.redteamExploitation)
 	if u.trafficCapture != nil && m.traffic != nil {
 		m.traffic.BashLoopGuard().SetCaptureEnabled(*u.trafficCapture)
 	}

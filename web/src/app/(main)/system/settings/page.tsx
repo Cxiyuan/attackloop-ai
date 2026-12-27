@@ -11,6 +11,7 @@ import {
   RadioTowerIcon,
   SearchIcon,
   ShieldAlertIcon,
+  TerminalIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -66,7 +67,8 @@ export default function SystemSettingsPage() {
     runtime,
     trafficRetention,
   } = state;
-  const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction } = switches;
+  const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction, redteamExploitation } =
+    switches;
   const { enabled: webSearch, backend, proxy: proxyInput } = webSearchState;
   const { set: braveKeySet, input: braveKeyInput } = apiKeys.brave;
   const { set: tavilyKeySet, input: tavilyKeyInput } = apiKeys.tavily;
@@ -192,6 +194,40 @@ export default function SystemSettingsPage() {
   const toggleTraffic = (v: boolean) => {
     dispatch({ type: "switchChanged", key: "trafficCapture", value: v }); // optimistic
     trafficSave.mutate(v);
+  };
+
+  // Red-team exploitation (WAF bypass + GetShell): opt-in, confirmed before it is
+  // turned on, optimistic with a revert on failure.
+  const redteamSave = useMutation({
+    mutationFn: (v: boolean) => api.setSettings({ redteam_exploitation_enabled: v }),
+    onSuccess: (s, v) => {
+      apply(s);
+      toast.success(
+        v
+          ? t("Enabled red-team exploitation: WAF bypass and GetShell tools are now available to new runs")
+          : t("Disabled red-team exploitation: the WAF and GetShell tools are revoked immediately"),
+      );
+    },
+    onError: (e, v) => {
+      dispatch({ type: "switchChanged", key: "redteamExploitation", value: !v });
+      saveFailed(e as Error);
+    },
+  });
+  const toggleRedteam = (v: boolean) => {
+    if (v) {
+      const ok = window.confirm(
+        t(
+          "Enable red-team exploitation (WAF bypass / GetShell)?\n\n" +
+            "· It only applies to hosts already in the current task scope.\n" +
+            "· WAF and GetShell requests and responses are recorded as evidence of the current task, stored locally and auditable. Global traffic capture is not turned on.\n" +
+            "· GetShell opens a real session on the target and can change its state; only proceed if you are authorized to do so.\n" +
+            "· Turning it off revokes the tools immediately.",
+        ),
+      );
+      if (!ok) return;
+    }
+    dispatch({ type: "switchChanged", key: "redteamExploitation", value: v }); // optimistic
+    redteamSave.mutate(v);
   };
 
   const toggleInjectPlanner = (v: boolean) => {
@@ -384,6 +420,9 @@ export default function SystemSettingsPage() {
     pythonDetect.isPending ||
     trafficSave.isPending ||
     bindingSave.isPending ||
+    // The red-team switch rebuilds every agent, so it must not be flipped again
+    // while its own save is still in flight.
+    redteamSave.isPending ||
     webSearchSave.isPending;
   const savingKey = braveKeySave.isPending;
   const savingTavilyKey = tavilyKeySave.isPending;
@@ -449,6 +488,50 @@ export default function SystemSettingsPage() {
               <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
                 {t(
                   "Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.",
+                )}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <TerminalIcon className="size-4" />
+              {t("Red-team exploitation (WAF bypass / GetShell)")}
+            </CardTitle>
+            <CardDescription>
+              {rich(
+                t(
+                  "Off by default. When enabled, a worker gains <code>waf_profile</code>, <code>waf_bypass</code>, <code>getshell_open</code>, <code>getshell_exec</code> and <code>getshell_close</code>, and the planner gains the read-only <code>waf_profile_list</code> and <code>getshell_list</code>. Only hosts already in the task scope are reachable.",
+                ),
+              )}
+              <br />
+              {rich(
+                t(
+                  "The requests and responses of these actions are recorded as <b>evidence of the current task</b> (local, auditable). Global traffic capture is <b>not</b> turned on, and <code>traffic_capture</code> keeps its own value. Turning the switch off revokes the tools immediately; a run that calls one then gets a fail-closed error.",
+                ),
+              )}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="redteam-exploitation" className="text-sm font-normal text-muted-foreground">
+                {redteamExploitation
+                  ? t("On · WAF bypass and GetShell tools are available")
+                  : t("Off · no WAF bypass or GetShell tool exists")}
+              </Label>
+              <Switch
+                id="redteam-exploitation"
+                checked={redteamExploitation}
+                disabled={!loaded || saving}
+                onCheckedChange={toggleRedteam}
+              />
+            </div>
+            {loaded && redteamExploitation && (
+              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+                {t(
+                  "GetShell opens a real session on the target and can change its state. Destructive, persistence, privilege-escalation and outbound commands are refused by policy. Close a session when you are done: an open foothold is state on the target.",
                 )}
               </p>
             )}
