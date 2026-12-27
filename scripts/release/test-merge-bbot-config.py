@@ -39,22 +39,22 @@ MARKER = "# artex-bbot-config-v2"
 OWNED = ("gowitness", "medusa", "legba")
 
 
-def run(image: pathlib.Path, config: pathlib.Path) -> subprocess.CompletedProcess:
+def run(image: pathlib.Path, config: pathlib.Path, *extra: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(MERGE), str(image), str(config)],
+        [sys.executable, str(MERGE), str(image), str(config), *extra],
         capture_output=True,
         text=True,
     )
 
 
-def merge(image: pathlib.Path, config: pathlib.Path) -> None:
-    proc = run(image, config)
+def merge(image: pathlib.Path, config: pathlib.Path, *extra: str) -> None:
+    proc = run(image, config, *extra)
     if proc.returncode != 0:
         raise AssertionError(f"merge failed for {config}: {proc.stderr.strip()}")
 
 
-def must_fail(image: pathlib.Path, config: pathlib.Path, needle: str) -> str:
-    proc = run(image, config)
+def must_fail(image: pathlib.Path, config: pathlib.Path, needle: str, *extra: str) -> str:
+    proc = run(image, config, *extra)
     assert proc.returncode == 1, f"expected exit 1 for {config}, got {proc.returncode} ({proc.stderr.strip()})"
     assert needle in proc.stderr, f"stderr for {config} does not mention {needle!r}: {proc.stderr.strip()}"
     return proc.stderr
@@ -200,6 +200,54 @@ dns:
         directory = tmpdir / "as-dir"
         directory.mkdir()
         must_fail(IMAGE, directory, "is a directory")
+
+        # 11b. Image top-level keys are applied to the user config, and operator
+        #      sub-keys the image does not set under them survive.
+        with_deps = tmpdir / "deps-user.yml"
+        with_deps.write_text(
+            "modules:\n  http:\n    threads: 4\n"
+            "deps:\n  ffuf:\n    version: 2.1.0\n  behavior: abort_on_failure\n",
+            encoding="utf-8",
+        )
+        merge(IMAGE, with_deps)
+        merged_deps = load(with_deps)
+        assert merged_deps["deps"]["behavior"] == "disable", \
+            "the image's deps.behavior was not applied over the user value"
+        assert merged_deps["deps"]["ffuf"]["version"] == "2.1.0", \
+            "the operator's deps.ffuf.version was not preserved"
+        assert merged_deps["modules"]["http"]["threads"] == 4, "a module edit was lost"
+
+        # 11c. --overrides wins over both the image and the user config, the result
+        #      is idempotent, and the overrides file is required to be a mapping.
+        overrides = tmpdir / "overrides.yml"
+        overrides.write_text(
+            "dns:\n  disable: true\nspeculate: false\ndnsresolve: false\n", encoding="utf-8"
+        )
+        dry = tmpdir / "dry-run.yml"
+        dry.write_text("modules:\n  http:\n    threads: 6\n", encoding="utf-8")
+        merge(IMAGE, dry, "--overrides", str(overrides))
+        dry_data = load(dry)
+        assert dry_data["dns"]["disable"] is True, "the dns override was not applied"
+        assert dry_data["speculate"] is False, "the speculate override was not applied"
+        assert dry_data["dnsresolve"] is False, "the dnsresolve override was not applied"
+        assert dry_data["modules"]["http"]["threads"] == 6, "a user module key was lost"
+        assert dry_data["deps"]["behavior"] == "disable", "the image deps key was lost"
+        before_dry = dry.read_bytes()
+        merge(IMAGE, dry, "--overrides", str(overrides))
+        assert dry.read_bytes() == before_dry, "an identical override merge rewrote the file"
+
+        merge(IMAGE, tmpdir / "dry-run-eq.yml", f"--overrides={overrides}")
+        assert load(tmpdir / "dry-run-eq.yml")["dns"]["disable"] is True, "--overrides= form failed"
+
+        must_fail(IMAGE, tmpdir / "dry-missing.yml", "does not exist", "--overrides", str(tmpdir / "nope.yml"))
+        not_mapping = tmpdir / "not-mapping.yml"
+        not_mapping.write_text("- a\n- b\n", encoding="utf-8")
+        must_fail(IMAGE, tmpdir / "dry-bad.yml", "not a YAML mapping", "--overrides", str(not_mapping))
+
+        # 11d. Unknown options and a missing --overrides value are usage errors.
+        for args in (("--overrides",), ("--bogus",)):
+            proc = run(IMAGE, tmpdir / "usage.yml", *args)
+            assert proc.returncode == 2, f"expected exit 2 for {args}, got {proc.returncode}"
 
         # 12. Unreadable user config: fail closed (skipped when running as root).
         if hasattr(os, "geteuid") and os.geteuid() != 0:

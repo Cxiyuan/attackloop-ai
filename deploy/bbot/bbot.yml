@@ -32,3 +32,10 @@ modules:
     mssql_wordlist: /opt/bbot-deps/data/seclists/mssql-betterdefaultpasslist.txt
     mysql_wordlist: /opt/bbot-deps/data/seclists/mysql-betterdefaultpasslist.txt
     postgresql_wordlist: /opt/bbot-deps/data/seclists/postgres-betterdefaultpasslist.txt
+# Module dependencies come from the build (requirements-bbot-modules.lock), so the
+# dependency installer is off in the config as well as on the command line: the
+# wrapper passes --no-deps and appends `deps.behavior=disable` as the last config
+# value. This key is the file-level part, and the merger applies it to existing
+# $HOME configs; operator sub-keys under `deps` (e.g. deps.ffuf.version) are kept.
+deps:
+  behavior: disable

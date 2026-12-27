@@ -599,15 +599,14 @@ RUN set -eux; \
     for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done; \
     head -n 1 /opt/bbot-deps/config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
     test -r /opt/bbot-deps/config/merge-bbot-config.py; \
-    /opt/bbot/bin/python -c 'import yaml; yaml.safe_load(open("/tmp/dry-run-overrides.yml"))'; \
-    grep -qx 'speculate: false' /tmp/dry-run-overrides.yml; \
-    grep -qx '  disable: true' /tmp/dry-run-overrides.yml; \
+    /opt/bbot/bin/python -c 'import yaml; d = yaml.safe_load(open("/tmp/dry-run-overrides.yml")); assert d["dns"]["disable"] is True, d; assert d["speculate"] is False, d; assert d["dnsresolve"] is False, d'; \
     config_home=/tmp/bbot-config-check; \
     rm -rf "$config_home"; \
     mkdir -p "$config_home"; \
     HOME="$config_home" bbot --version >/dev/null; \
     head -n 1 "$config_home/.config/bbot/bbot.yml" | grep -qx '# artex-bbot-config-v2'; \
     grep -q 'snmp_wordlist: /opt/bbot-deps/data/seclists/snmp-communities.txt' "$config_home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); assert d["deps"]["behavior"] == "disable", d' "$config_home/.config/bbot/bbot.yml"; \
     md5sum "$config_home/.config/bbot/bbot.yml" > /tmp/bbot-config-sum; \
     HOME="$config_home" bbot --version >/dev/null; \
     md5sum -c /tmp/bbot-config-sum; \
@@ -621,25 +620,29 @@ RUN set -eux; \
 # stays as a second, coarser check for a non-zero exit (a traceback or a CLI
 # failure). HOME is a throwaway dir so bbot's ~/.bbot and the wrapper-merged config
 # never touch /root.
-# The throwaway config is the merged image config plus
-# deploy/bbot/dry-run-overrides.yml: DNS is disabled (a dry-run never resolves the
-# target, and the offline RUN must not depend on a resolver) and the default-enabled
-# internal module speculate is turned off. speculate watches DNS_NAME, so bbot
-# 3.1.0's preset.bake() would otherwise abort the dry-run with
+# The throwaway config is the merged image config with
+# deploy/bbot/dry-run-overrides.yml applied by the merger (--overrides, a structured
+# deep merge rather than a YAML text append): DNS is disabled (a dry-run never
+# resolves the target, and the offline RUN must not depend on a resolver), the
+# default-enabled internal module speculate is turned off, and the resolver module
+# dnsresolve is off too. speculate watches DNS_NAME, so bbot 3.1.0's preset.bake()
+# would otherwise abort the dry-run with
 # "[ERRR] dnsresolve is required by these enabled modules but is disabled: speculate."
-# portscan, the only -m module in this list that watches DNS_NAME, is absent as
-# well (masscan itself is still asserted by the command -v checks above), so no
-# requested module depends on the resolver either way. check-bbot-dns-disabled-modules.py
-# re-derives both populations (the -m list and the default-enabled internal
-# modules) from the installed bbot sources and the throwaway config, and fails
-# before bbot runs if either would trip preset.bake().
+# dnsresolve would not abort, but its setup() returns a soft failure while
+# dns.disable is true ("DNS resolution is disabled in the config"), which
+# check-bbot-dry-run.py rejects. Turning it off is only sound because nothing else
+# needs it: portscan, the only -m module in this list that watches DNS_NAME, is
+# absent as well (masscan itself is still asserted by the command -v checks
+# above), so neither the -m list nor the enabled internal modules consume
+# DNS_NAME. check-bbot-dns-disabled-modules.py re-derives both populations and the
+# resolver switch from the installed bbot sources and the throwaway config, and
+# fails before bbot runs if the config is not self-consistent.
 RUN set -eux; \
     modules="$BBOT_DRY_RUN_MODULES"; \
     home=/tmp/bbot-dryrun-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
-    cat /tmp/dry-run-overrides.yml >> "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
     /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
@@ -662,8 +665,7 @@ RUN --network=none set -eux; \
     home=/tmp/bbot-offline-home; \
     rm -rf "$home"; \
     mkdir -p "$home/.config/bbot"; \
-    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml"; \
-    cat /tmp/dry-run-overrides.yml >> "$home/.config/bbot/bbot.yml"; \
+    /opt/bbot/bin/python /opt/bbot-deps/config/merge-bbot-config.py /opt/bbot-deps/config/bbot.yml "$home/.config/bbot/bbot.yml" --overrides /tmp/dry-run-overrides.yml; \
     /opt/bbot/bin/python /tmp/check-bbot-dns-disabled-modules.py "$modules" "$home/.config/bbot/bbot.yml"; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \

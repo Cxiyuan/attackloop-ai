@@ -16,6 +16,12 @@ Cases:
   checker exists to prevent;
 - a hypothetical new default-enabled internal module that watches DNS_NAME fails
   and names the exact key to add;
+- leaving dnsresolve enabled while dns.disable is true fails, because bbot would
+  soft-fail its setup and the strict log checker rejects that record;
+- an internal module inside a nested package (bbot loads bbot/modules/internal
+  recursively) is found and checked like a top-level one;
+- a suite member (a lightfuzz submodule) that watches DNS_NAME fails the check for
+  the suite name, because bbot expands the suite and bakes every member;
 - portscan in the -m list fails;
 - an unknown module name fails instead of being skipped;
 - a config without dns.disable: true is refused.
@@ -114,6 +120,16 @@ def dry_run_config(tmpdir: pathlib.Path, extra: str = "") -> pathlib.Path:
     return path
 
 
+def overrides_without(key_line: str) -> str:
+    """The override file with one top-level key removed (to provoke a failure)."""
+    kept = [
+        line
+        for line in OVERRIDES.read_text(encoding="utf-8").splitlines()
+        if line.strip() != key_line
+    ]
+    return "\n".join(kept) + "\n"
+
+
 def check(pythonpath: pathlib.Path, modules: str, config: pathlib.Path) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(pythonpath)
@@ -128,6 +144,10 @@ def check(pythonpath: pathlib.Path, modules: str, config: pathlib.Path) -> subpr
 def main() -> int:
     overrides = yaml.safe_load(OVERRIDES.read_text(encoding="utf-8"))
     assert overrides.get("speculate") is False, "deploy/bbot/dry-run-overrides.yml must set speculate: false"
+    assert overrides.get("dnsresolve") is False, (
+        "deploy/bbot/dry-run-overrides.yml must set dnsresolve: false; bbot soft-fails "
+        "dnsresolve setup while dns.disable is true"
+    )
     assert overrides.get("dns", {}).get("disable") is True, "dry-run overrides must set dns.disable: true"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -140,7 +160,10 @@ def main() -> int:
         assert proc.returncode == 0, proc.stderr
         enabled = proc.stdout.split("(", 1)[1].split(")", 1)[0].split(",")
         assert "speculate" not in enabled, f"speculate must be off via the overrides: {proc.stdout.strip()}"
-        assert "dnsresolve" in enabled, f"internal modules must be covered: {proc.stdout.strip()}"
+        assert "dnsresolve" not in enabled, (
+            f"dnsresolve must be off via the overrides: {proc.stdout.strip()}"
+        )
+        assert "excavate" in enabled, f"internal modules must be covered: {proc.stdout.strip()}"
 
         # 2. Without `speculate: false` the check fails and names speculate.
         no_speculate = dry_run_config(tmpdir, "\nspeculate: true\n")
@@ -161,6 +184,20 @@ def main() -> int:
         newdns_off = dry_run_config(tmpdir, "\nnewdns: false\n")
         proc = check(package_root, MODULES, newdns_off)
         assert proc.returncode == 0, proc.stderr
+
+        # 4b. Leaving dnsresolve enabled fails: bbot soft-fails its setup while
+        # dns.disable is true and the strict log checker rejects "Setup soft-failed".
+        resolver_on = tmpdir / "resolver-on.yml"
+        resolver_on.write_text(
+            IMAGE_CONFIG.read_text(encoding="utf-8")
+            + overrides_without("dnsresolve: false")
+            + "newdns: false\n",
+            encoding="utf-8",
+        )
+        proc = check(package_root, MODULES, resolver_on)
+        assert proc.returncode == 1, f"an enabled dnsresolve must fail the check, got {proc.returncode}"
+        assert "dnsresolve" in proc.stderr, proc.stderr
+        assert "dry-run-overrides.yml" in proc.stderr, "the failure must say where to add the key"
 
         # 5. portscan in the -m list is rejected.
         proc = check(package_root, MODULES + ",portscan", newdns_off)
@@ -185,6 +222,34 @@ def main() -> int:
         )
         assert proc.returncode == 2, f"expected usage exit for one argument, got {proc.returncode}"
         assert "usage:" in proc.stderr, proc.stderr
+
+        # 9. An internal module inside a nested package is found and checked: bbot
+        #    walks bbot/modules/internal recursively, so a subpackage module is
+        #    enabled by default exactly like a top-level one.
+        nested = package_root / "bbot" / "modules" / "internal" / "subpkg"
+        nested.mkdir()
+        (nested / "__init__.py").write_text("", encoding="utf-8")
+        (nested / "nested.py").write_text(
+            'class nested(BaseInternalModule):\n    watched_events = ["DNS_NAME"]\n',
+            encoding="utf-8",
+        )
+        proc = check(package_root, MODULES, newdns_off)
+        assert proc.returncode == 1, "a nested internal module watching DNS_NAME must fail the check"
+        assert "nested" in proc.stderr, proc.stderr
+        nested_off = dry_run_config(tmpdir, "\nnewdns: false\nnested: false\n")
+        proc = check(package_root, MODULES, nested_off)
+        assert proc.returncode == 0, proc.stderr
+
+        # 10. A suite member that watches DNS_NAME fails for the suite name: bbot
+        #     expands the suite and preset.bake() checks every member.
+        members = package_root / "bbot" / "modules" / "lightfuzz" / "submodules"
+        members.mkdir(parents=True)
+        (members / "member.py").write_text(
+            'class member(BaseModule):\n    watched_events = ["DNS_NAME"]\n', encoding="utf-8"
+        )
+        proc = check(package_root, MODULES, nested_off)
+        assert proc.returncode == 1, "a suite member watching DNS_NAME must fail the check"
+        assert "lightfuzz" in proc.stderr, proc.stderr
 
     print("check-bbot-dns-disabled-modules tests: PASS")
     return 0

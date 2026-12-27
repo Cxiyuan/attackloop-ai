@@ -22,6 +22,17 @@ Both module populations are checked:
   (``speculate: True``). speculate watches DNS_NAME, which is why the dry-run
   overrides set ``speculate: false`` (deploy/bbot/dry-run-overrides.yml).
 
+The resolver module itself is checked too. bbot's dnsresolve.setup() returns a
+soft failure when ``dns.disable`` is true:
+
+    [INFO] Setup soft-failed for dnsresolve: DNS resolution is disabled in the config
+
+check-bbot-dry-run.py rejects any "Setup soft-failed" record, so leaving
+``dnsresolve`` enabled fails the build even though nothing needs it. This script
+requires it to be off while DNS is disabled, which is only correct because the
+same run also proves that no enabled internal or -m module watches DNS_NAME
+(bbot's preset.bake() would otherwise demand the resolver).
+
 Suite names (lightfuzz) are checked through their suite base module; a member
 that watches DNS_NAME is still rejected by bbot's own preset.bake() when the
 dry-run runs. A module whose source cannot be found is an error, not a skip: the
@@ -40,9 +51,12 @@ import sys
 import yaml
 
 DNS_EVENT = "DNS_NAME"
+# bbot's resolver module: soft-fails its own setup when dns.disable is true.
+RESOLVER_MODULE = "dnsresolve"
 INTERNAL_DIR = pathlib.Path("modules") / "internal"
-# Not modules: the package marker and the internal module base class.
-INTERNAL_SKIP = {"__init__", "base"}
+# bbot's own internal base class, not a module. Nested packages may legitimately
+# contain a module called base, so this only excludes the top-level file.
+INTERNAL_BASE = "base"
 
 
 def fail(message: str) -> "NoReturn":
@@ -58,15 +72,27 @@ def bbot_package_dir() -> pathlib.Path:
 
 
 def module_files(root: pathlib.Path, name: str) -> list:
-    """Return the source file(s) that define the module, at any package depth."""
+    """Return the source file(s) that define the module, at any package depth.
+
+    A module can be a single file, a package (bbot's internal modules and the
+    deadly/ subpackage), or a suite directory whose members are separate files
+    (lightfuzz). Suite members are included: bbot expands a suite into its members
+    and preset.bake() checks every one of them, so a member that watches DNS_NAME
+    fails the bake just like the suite module itself would.
+    """
     candidates = [
         root / f"{name}.py",
         root / name / f"{name}.py",
         root / name / "__init__.py",
     ]
-    found = [path for path in candidates if path.is_file()]
+    found = {path for path in candidates if path.is_file()}
+    directory = root / name
+    if directory.is_dir():
+        found.update(
+            path for path in directory.rglob("*.py") if path.name != "__init__.py"
+        )
     if found:
-        return found
+        return sorted(found)
     return sorted(root.rglob(f"{name}.py"))
 
 
@@ -92,6 +118,13 @@ def watched_events(paths: list) -> set:
 
 
 def internal_module_names(package: pathlib.Path) -> list:
+    """Every internal module bbot would load, including nested packages.
+
+    bbot's module loader walks bbot/modules/internal recursively, so the check must
+    too: a subpackage module that watches DNS_NAME is enabled by default exactly
+    like a top-level one. __init__.py is a package marker and bbot/modules/internal/
+    base.py is the shared base class, so neither is a module.
+    """
     directory = package / INTERNAL_DIR
     if not directory.is_dir():
         fail(
@@ -99,9 +132,16 @@ def internal_module_names(package: pathlib.Path) -> list:
             "bbot/modules/internal to find the default-enabled modules and must be updated "
             "if this bbot version moved them"
         )
-    return sorted(
-        path.stem for path in directory.glob("*.py") if path.stem not in INTERNAL_SKIP
-    )
+    names = set()
+    for path in sorted(directory.rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        if path.parent == directory and path.stem == INTERNAL_BASE:
+            continue
+        names.add(path.stem)
+    if not names:
+        fail(f"no internal module sources found under {directory}")
+    return sorted(names)
 
 
 def default_internal_modules(package: pathlib.Path) -> dict:
@@ -152,6 +192,7 @@ def main() -> int:
 
     package = bbot_package_dir()
     modules_root = package / "modules"
+    internal_root = package / INTERNAL_DIR
     defaults = default_internal_modules(package)
     internal = internal_module_names(package)
 
@@ -161,9 +202,9 @@ def main() -> int:
         if not effective(config, defaults, name):
             continue
         enabled_internal.append(name)
-        paths = module_files(modules_root, name)
+        paths = module_files(internal_root, name)
         if not paths:
-            problems.append(f"{name} (bbot internal module): source not found under {modules_root}")
+            problems.append(f"{name} (bbot internal module): source not found under {internal_root}")
             continue
         events = watched_events(paths)
         if DNS_EVENT in events:
@@ -172,6 +213,14 @@ def main() -> int:
                 f"incompatible with dns.disable: true; add `{name}: false` to "
                 "deploy/bbot/dry-run-overrides.yml"
             )
+
+    if RESOLVER_MODULE in enabled_internal:
+        problems.append(
+            f"{RESOLVER_MODULE} (bbot internal module): enabled while dns.disable is true; "
+            'bbot soft-fails its setup ("DNS resolution is disabled in the config") and '
+            "check-bbot-dry-run.py rejects that record; add "
+            f"`{RESOLVER_MODULE}: false` to deploy/bbot/dry-run-overrides.yml"
+        )
 
     for name in modules:
         paths = module_files(modules_root, name)
@@ -186,7 +235,7 @@ def main() -> int:
             )
 
     if problems:
-        print("DNS-disabled dry-run would fail bbot's preset.bake():", file=sys.stderr)
+        print("the DNS-disabled dry-run config is invalid:", file=sys.stderr)
         print("\n".join(f"  - {problem}" for problem in problems), file=sys.stderr)
         return 1
 
