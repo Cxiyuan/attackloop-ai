@@ -72,7 +72,18 @@ ARG ANDROID_PLATFORM_TOOLS_SHA256=214548146cadb2ca3508143d8a1d4be4c59de5bb837253
 # so the worker Python client and REA MCP Node binding speak the same Frida protocol.
 ARG FRIDA_VERSION=17.23.2
 ARG FRIDA_TOOLS_VERSION=14.11.0
+# Every apt call in this file uses one fixed snapshot.debian.org timestamp
+# (2026-12-27T00:00:00Z) instead of the live mirrors, so a rebuild resolves the same
+# package versions. check-valid-until=no is required for archived Release files.
+# The sources.list written here stays in place for the later python3-pip and purge
+# steps.
 RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \

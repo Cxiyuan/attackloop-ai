@@ -94,9 +94,22 @@ ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb
 ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
 ARG SQLMAP_VERSION=1.9.9
 ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git unzip \
-    && rm -rf /var/lib/apt/lists/*
+# Every apt fetch in this file goes through one fixed snapshot.debian.org timestamp
+# (2026-12-27T00:00:00Z), not the live mirrors: all three suites resolve to the
+# versions the archive held at that instant, so a rebuild installs the same packages
+# even after a mirror push. check-valid-until=no is required for archived Release
+# files; their signatures are still verified against the archive keyring. Bump the
+# timestamp deliberately, after checking the Release files at the new timestamp.
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl git unzip; \
+    rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; \
@@ -165,24 +178,32 @@ RUN set -eux; \
 # ---------------------------------------------------------------- runtime ---
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
-# Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Same fixed snapshot as the tools stage. The sources.list stays in place, so the
+# later arm64 chromium install (bbot block) and `playwright install --with-deps`
+# also read the archived suites instead of the live mirrors.
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
       python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
-      hashcat hydra john ncrack openssh-client ssh-audit sshpass \
-    && rm -rf /var/lib/apt/lists/*
-# Python packages needed by agent-generated scripts
-RUN pip install --no-cache-dir --break-system-packages \
-      requests==2.32.3 \
-      beautifulsoup4==4.12.3 \
-      lxml==5.3.0 \
-      urllib3==2.2.3 \
-      pyyaml==6.0.2 \
-      jinja2==3.1.4 \
-      colorama==0.4.6 \
-      tqdm==4.67.1
+      hashcat hydra john ncrack openssh-client ssh-audit sshpass; \
+    rm -rf /var/lib/apt/lists/*
+# Python packages needed by agent-generated scripts. Installed from a fully hashed
+# lock: every direct and transitive package is pinned with == and a SHA-256 in
+# requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
+# not in the file. The lock covers CPython 3.12 wheels for linux/amd64 and arm64.
+COPY requirements-runtime.lock /tmp/requirements-runtime.lock
+RUN pip install --no-cache-dir --break-system-packages --require-hashes \
+      -r /tmp/requirements-runtime.lock \
+    && rm -f /tmp/requirements-runtime.lock
 # Node 22 from the official nodejs.org tarball: bookworm's apt nodejs is 18,
 # Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
 # workflows. Verified against a digest pinned here rather than against the fetched
@@ -285,30 +306,44 @@ RUN set -eux; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
 
 
-# Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
+# Preinstall Playwright MCP and CLI so no network download is needed at runtime.
 # @playwright/mcp: the seeded browser MCP runs the playwright-mcp binary directly.
-# `npx @playwright/mcp` is not used: it queries the npm registry on every start even
-# with the package installed globally.
+# `npx @playwright/mcp` is not used: it queries the npm registry on every start.
 # @playwright/cli: provides playwright-cli, verified with --help right after install.
-# Then install playwright (browser management) and preinstall chromium plus its system
-# dependencies via --with-deps. @playwright/mcp and @playwright/cli bundle their own
-# playwright-core, which can expect a different Chromium build than
-# playwright@PLAYWRIGHT_VERSION installs, so that build is installed as well (second
-# install line); without it neither can launch a browser. All three packages are
-# pinned; upgrade deliberately. Each pin must bundle Chromium 157.0.8103.50 or later
-# (the pins below all bundle 159.0.8154.6, Playwright revision 1255), and
-# server/playwright_pins_test.go refuses older ones.
+# The three packages come from deploy/playwright/package-lock.json via `npm ci`, so
+# every package in the tree - including the playwright-core copies @playwright/mcp
+# and @playwright/cli load - has a version and an integrity hash in the repository.
+# The versions are pinned twice (package.json and the ARGs below); the build fails if
+# they disagree, and server/playwright_pins_test.go reads the ARGs. Upgrade
+# deliberately. Each pin must bundle Chromium 157.0.8103.50 or later (the current
+# pins all bundle 159.0.8154.6, Playwright revision 1255), and the test refuses
+# older ones.
 ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 ARG PLAYWRIGHT_CLI_VERSION=0.1.25
 ARG PLAYWRIGHT_VERSION=1.65.1
-# playwright-core's exports map hides cli.js from require.resolve, so run the
-# binary npm links for @playwright/mcp instead: it is the copy MCP actually
-# loads, and it installs the Chromium revision that copy expects.
-RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
-    && playwright-cli --help \
-    && playwright install --with-deps chromium \
-    && "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium \
-    && rm -rf /var/lib/apt/lists/*
+COPY deploy/playwright/package.json deploy/playwright/package-lock.json /opt/playwright-tools/
+# npm ci verifies every tarball against the lock's integrity hash. --ignore-scripts
+# keeps npm lifecycle scripts out of the build; the browser downloads happen only in
+# the explicit install lines below. The three names the image exposes on PATH are
+# linked into /usr/local/bin, and both tools resolve their playwright-core from the
+# locked tree instead of a global prefix.
+RUN set -eux; \
+    cd /opt/playwright-tools; \
+    node -e 'const p=require("/opt/playwright-tools/package.json"); const want={"@playwright/cli":process.env.PLAYWRIGHT_CLI_VERSION,"@playwright/mcp":process.env.PLAYWRIGHT_MCP_VERSION,"playwright":process.env.PLAYWRIGHT_VERSION}; for (const name of Object.keys(want)) { if (p.dependencies[name]!==want[name]) { throw new Error("package.json pins "+name+"@"+p.dependencies[name]+", Dockerfile ARG is "+want[name]); } }'; \
+    npm ci --ignore-scripts --no-audit --no-fund; \
+    test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/cli/package.json").version')" = "$PLAYWRIGHT_CLI_VERSION"; \
+    test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/mcp/package.json").version')" = "$PLAYWRIGHT_MCP_VERSION"; \
+    test "$(node -p 'require("/opt/playwright-tools/node_modules/playwright/package.json").version')" = "$PLAYWRIGHT_VERSION"; \
+    ln -sf /opt/playwright-tools/node_modules/.bin/playwright /usr/local/bin/playwright; \
+    ln -sf /opt/playwright-tools/node_modules/.bin/playwright-cli /usr/local/bin/playwright-cli; \
+    ln -sf /opt/playwright-tools/node_modules/.bin/playwright-mcp /usr/local/bin/playwright-mcp; \
+    playwright-cli --help; \
+    playwright install --with-deps chromium; \
+    mcp_core="$(node -e 'const p=require("path"); const {createRequire}=require("module"); const r=createRequire("/opt/playwright-tools/node_modules/@playwright/mcp/cli.js"); process.stdout.write(p.dirname(r.resolve("playwright-core/package.json")))')"; \
+    echo "playwright-core loaded by @playwright/mcp: $mcp_core"; \
+    test -f "$mcp_core/cli.js"; \
+    node "$mcp_core/cli.js" install chromium; \
+    rm -rf /var/lib/apt/lists/*
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.

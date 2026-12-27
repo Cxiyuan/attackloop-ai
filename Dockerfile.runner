@@ -26,7 +26,19 @@ RUN set -eu; \
     go version -m /out/artex-runner | grep -q "GOARCH=${TARGETARCH}"
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+# Fixed snapshot.debian.org timestamp (2026-12-27T00:00:00Z) for every apt call; see
+# the tools stage of the main Dockerfile for the rationale. check-valid-until=no is
+# required for the archived Release files.
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
+    rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/artex-runner /usr/local/bin/artex-runner
 # The runtime stage is built for the target platform, so its dpkg
 # architecture is the architecture the entrypoint binary must match. Check
