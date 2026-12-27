@@ -388,23 +388,31 @@ RUN set -eux; \
 # dependency the lock did not install, and scans run with --no-deps under an
 # egress allowlist.
 #
-# /usr/local/bin/bbot is a wrapper, not a symlink: it exports
-# BBOT_SHARED_DEPS_DIR=/opt/bbot-deps. Agent scans run as the executor, whose HOME
-# is a runtime volume, so bbot's default $HOME-based tools dir would not contain the
-# tools baked into this image. The fixed shared dir lets the retirejs module resolve
-# its Node/retire layout (/opt/bbot-deps/tools/node and retirejs) and gives every
-# scan the same tools/cache/temp tree. /opt/bbot-deps is owned root:10001 (the
+# /usr/local/bin/bbot is a wrapper, not a symlink: it pins
+# BBOT_SHARED_DEPS_DIR=/opt/bbot-deps and ignores an inherited value. Agent scans
+# run as the executor, whose HOME is a runtime volume, so bbot's default $HOME-based
+# tools dir would not contain the tools baked into this image. The fixed shared dir
+# lets the retirejs module resolve its Node/retire layout
+# (/opt/bbot-deps/tools/node and retirejs) and gives every scan the same
+# tools/cache/temp tree; pinning it also keeps a scan from pointing bbot's deps home
+# at a directory the executor can write. /opt/bbot-deps is owned root:10001 (the
 # default executor gid); a custom -exec-gid needs that ownership adjusted.
 #
 # The wrapper (scripts/release/bbot-wrapper.sh, installed as /usr/local/bin/bbot)
-# also deep-merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
-# ~/.config/bbot/bbot.yml on every invocation, replacing only the image-owned keys
-# under modules.gowitness/medusa/legba and preserving the rest of the operator's
-# config, so executor-run scans and upgraded deployments read the baked module
-# config (local SecLists/retire.js data paths) instead of the upstream URLs. A
-# failed merge is fail-closed, and the wrapper always passes --no-deps (module
-# dependencies come from the hashed locks at build time) while refusing
-# --install-all-deps/--force-deps/--retry-deps. The installed nuclei module is
+# deep-merges /opt/bbot-deps/config/bbot.yml into the scan HOME's
+# ~/.config/bbot/bbot.yml on every invocation: the image-owned keys under
+# modules.gowitness/medusa/legba plus the image's top-level `deps` key, with the rest
+# of the operator's config preserved, so executor-run scans and upgraded deployments
+# read the baked module config (local SecLists/retire.js data paths) instead of the
+# upstream URLs. A failed merge is fail-closed. For dependencies the wrapper refuses
+# --install-all-deps/--force-deps/--retry-deps, always passes --no-deps and appends
+# `deps.behavior=disable` as the last config value (bbot's installer runs
+# install_core_deps() before it looks at deps.behavior, so the flags themselves must
+# never reach it). It classifies every argument against
+# /opt/bbot-deps/config/bbot-cli-options.txt, the exact option table generated below
+# by scripts/release/bbot-cli-options.py, and refuses any spelling argparse would
+# resolve invisibly (--in, --force-, --confi, -vc) instead of passing it on. The
+# installed nuclei module is
 # patched (with source-text assertions) to reuse the baked pinned
 # /opt/nuclei-templates tree rather than run an unpinned
 # `nuclei -update-templates`, and retirejs is patched to read the baked
@@ -436,6 +444,7 @@ COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
 COPY scripts/release/check-bbot-dns-disabled-modules.py /tmp/check-bbot-dns-disabled-modules.py
 COPY scripts/release/merge-bbot-config.py /opt/bbot-deps/config/merge-bbot-config.py
 COPY scripts/release/bbot-wrapper.sh /usr/local/bin/bbot
+COPY scripts/release/bbot-cli-options.py /tmp/bbot-cli-options.py
 # arm64: retirejs's module source still names the x86-64 Node archive for its
 # ansible path; patch it to arm64 so a future forced repair fetches the right one.
 # The build itself installs no ansible/common tool downloads; chromium comes from
@@ -457,6 +466,13 @@ RUN set -eux; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     /opt/bbot/bin/python /tmp/assert-bbot-module-deps.py; \
     rm -f /tmp/assert-bbot-module-deps.py; \
+    /opt/bbot/bin/python /tmp/bbot-cli-options.py > /opt/bbot-deps/config/bbot-cli-options.txt; \
+    rm -f /tmp/bbot-cli-options.py; \
+    chmod 0644 /opt/bbot-deps/config/bbot-cli-options.txt; \
+    test -s /opt/bbot-deps/config/bbot-cli-options.txt; \
+    grep -Fxq -- '--config' /opt/bbot-deps/config/bbot-cli-options.txt; \
+    grep -Fxq -- '--no-deps' /opt/bbot-deps/config/bbot-cli-options.txt; \
+    grep -Fxq -- '--install-all-deps' /opt/bbot-deps/config/bbot-cli-options.txt; \
     chmod 0755 /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
@@ -599,6 +615,7 @@ RUN set -eux; \
     for name in ssh ftp telnet vnc mssql mysql postgresql; do grep -q "    ${name}_wordlist: /opt/bbot-deps/data/seclists/" /opt/bbot-deps/config/bbot.yml; done; \
     head -n 1 /opt/bbot-deps/config/bbot.yml | grep -qx '# artex-bbot-config-v2'; \
     test -r /opt/bbot-deps/config/merge-bbot-config.py; \
+    test -s /opt/bbot-deps/config/bbot-cli-options.txt; \
     /opt/bbot/bin/python -c 'import yaml; d = yaml.safe_load(open("/tmp/dry-run-overrides.yml")); assert d["dns"]["disable"] is True, d; assert d["speculate"] is False, d; assert d["dnsresolve"] is False, d'; \
     config_home=/tmp/bbot-config-check; \
     rm -rf "$config_home"; \
