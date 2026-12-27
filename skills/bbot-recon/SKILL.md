@@ -121,8 +121,8 @@ run, and refuses any argument it cannot classify instead of passing it on:
   `/opt/bbot/bin/python -m bbot` directly bypasses the wrapper, the merged config
   and the dependency control; that path is unsupported and out of scope.
 
-Correct: `bbot -t example.com -m sslcert,robots -n host-deep -c spider_distance=1`
-Wrong: `bbot --dry -t example.com` (abbreviation), `bbot -vc spider_distance=1`
+Correct: `bbot -t example.com -m sslcert,robots -n host-deep -c web.spider_distance=1`
+Wrong: `bbot --dry -t example.com` (abbreviation), `bbot -vc web.spider_distance=1`
 (combined), `bbot -c deps.behavior=install` (deps.*),
 `bbot -c --in` (value starts with `-`), `bbot -t example.com -- -m x` (`--`),
 `/opt/bbot/bin/bbot -t example.com` (bypasses the wrapper).
@@ -144,8 +144,8 @@ One scan per intent, named after it (`passive-subdoms`, `takeover`, `params`).
 
 Rate control: fewer modules per scan; `--exclude-cdn` to skip CDN/WAF
 backends; identify yourself when the program asks for it
-(`--user-agent "..."`); cap the spider with `-c spider_distance=1
-spider_depth=2` on sensitive programs. When in doubt, split into two passive
+(`--user-agent "..."`); cap the spider with `-c web.spider_distance=1
+web.spider_depth=2` on sensitive programs. When in doubt, split into two passive
 scans rather than one broad active scan.
 
 ## Ingestion

@@ -324,7 +324,8 @@ bash scripts/release/scan-secrets.sh
    与组合短选项一律 exit 2；config 值以 `-` 开头、带前后空白、含换行/控制字符、为空、`--`、
    `deps.*` 全部拒绝；`BBOT_SHARED_DEPS_DIR` 固定为 `/opt/bbot-deps`；`BBOT_TESTING`/
    `BBOT_TEST_CONFIG_DIR` 被 unset；HOME 空/unset fail-closed；image-owned 输入移到
-   `/opt/bbot-config`（root:root 0755、文件 0644，executor 不可替换）；checker 按 bbot loader
+   `/opt/bbot-config`（目录 root:root 0755，`merge-bbot-config.py` 与 wrapper 0755，
+   生成的 `bbot-cli-options.txt` 0644——executor 只能读，不能替换）；checker 按 bbot loader
    语义只认 internal 顶层文件。
    **仍未由该 HEAD 的双 CI 与 main dry-run 证明**，要确认三件事：生成的选项表含 bbot 3.1.0 的
    `--no-color`、普通位置参数（trailing args）不被吞掉、dnsresolve 的 soft-fail 不再出现。
