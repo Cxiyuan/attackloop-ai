@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -145,6 +146,63 @@ func TestRedteamFootholdOverviewDedupesLiveFactsPerSession(t *testing.T) {
 	}
 	// host and kind still come from the row, not from the newest fact.
 	if host, _ := matched[0]["host"].(string); host != "127.0.0.1" {
+		t.Fatalf("host = %q, want the row's host", host)
+	}
+}
+
+// A transient read failure must not consume the session's one slot: the session is only
+// "seen" once it has been reported, so the next live fact for the same session is tried
+// again and the row still wins. An implementation that marks a session seen before the
+// read returns zero entries here.
+func TestRedteamFootholdOverviewRetriesAfterATransientReadFailure(t *testing.T) {
+	store := guardTaskStore(t)
+	handle := store.DB()
+	taskID := redteamTaskID(store)
+	now := time.Now()
+
+	sess := dbSession(store, taskID, db.RedteamKindCmdHTTP, db.RedteamStateActive)
+	sess.Host = "row.example.test"
+	sess.VerifiedAt = &now
+	id, err := handle.CreateRedteamSession(context.Background(), sess)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	// Two live facts for one session: whichever one is read first hits the injected
+	// failure, and the other must still produce the single entry.
+	for i := 0; i < 2; i++ {
+		addGuardNode(t, store, db.KindFact, map[string]any{
+			"subtype": db.FactSubtypeFoothold, "session_id": id, "kind": db.RedteamKindWebshellHTTP,
+			"state": db.RedteamStateActive, "host": "fact.example.test",
+		}, "confirmed")
+	}
+
+	before := redteamEvidenceHooks
+	t.Cleanup(func() { redteamEvidenceHooks = before })
+	calls := 0
+	redteamEvidenceHooks.FootholdSessionRead = func(ctx context.Context, sessionID int64) (*db.RedteamSession, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("injected transient read failure")
+		}
+		return handle.GetRedteamSession(ctx, sessionID)
+	}
+
+	entries := redteamFootholdOverview(NewToolSet(store, "worker"))
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want exactly 1 (a transient failure must not consume the slot): %+v", len(entries), entries)
+	}
+	if calls < 2 {
+		t.Fatalf("the session was read %d times, want it retried through the second fact", calls)
+	}
+	entry := entries[0]
+	if got, _ := entry["session_id"].(int64); got != id {
+		t.Fatalf("session_id = %d, want %d", got, id)
+	}
+	if state, _ := entry["state"].(string); state != db.RedteamStateActive {
+		t.Fatalf("state = %q, want active", state)
+	}
+	if host, _ := entry["host"].(string); host != "row.example.test" {
 		t.Fatalf("host = %q, want the row's host", host)
 	}
 }

@@ -1069,6 +1069,9 @@ var redteamEvidenceHooks struct {
 	ClosingCapabilityNode func() error
 	// ClosingFootholdNode fails the closing foothold fact written by the settlement.
 	ClosingFootholdNode func() error
+	// FootholdSessionRead overrides the session lookup the planner's foothold overview
+	// performs, so a transient read failure can be exercised. nil means the real store.
+	FootholdSessionRead func(ctx context.Context, id int64) (*db.RedteamSession, error)
 }
 
 // redteamStateCtx is the context for a session state write. It is detached from
