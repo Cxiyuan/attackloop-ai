@@ -54,9 +54,10 @@ RUN --mount=type=cache,target=/src/web/.next/cache set -eux; \
       if timeout -k 60 1800 npm run build:static; then \
         break; \
       fi; \
-      rm -rf .next out; \
+      if [ -d .next ]; then find .next -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} +; fi; \
+      rm -rf out; \
       if [ "$attempt" -ge 2 ]; then echo "npm run build:static failed on attempt $attempt" >&2; exit 1; fi; \
-      echo "npm run build:static failed on attempt $attempt; removed .next and out and retrying" >&2; \
+      echo "npm run build:static failed on attempt $attempt; cleared .next (except the cache mount) and out and retrying" >&2; \
     done; \
     rm -rf /root/.npm/_logs
 
@@ -431,11 +432,13 @@ RUN set -eux; \
 #
 # The image-owned inputs of that wrapper (bbot.yml, merge-bbot-config.py and the
 # generated bbot-cli-options.txt) live in /opt/bbot-config, which is root:root 0755:
-# /opt/bbot-deps has to stay group-writable for cache/temp/tools, so a config file
-# there could be replaced by the executor, and replacing the option table or the
-# merger would talk the wrapper out of every check it makes (an option table without
-# --install-all-deps, for example, lets --in through as an unknown option that
-# argparse then resolves). The data RUN asserts the modes below.
+# /opt/bbot-deps has to stay group-writable for cache/temp/tools, so a config or
+# merger file there could be replaced by the executor: a merger that writes nothing
+# would leave scans reading the upstream module URLs, and a config without the image
+# keys would restore the upstream SecLists/retire.js paths. A replaced option table
+# is the least dangerous of the three (an unknown flag is refused, so it degrades to
+# refusals rather than a bypass) but it is the same trust boundary. The data RUN
+# asserts the modes below.
 #
 # The wrapper (scripts/release/bbot-wrapper.sh, installed as /usr/local/bin/bbot)
 # deep-merges /opt/bbot-config/bbot.yml into the scan HOME's
@@ -713,8 +716,12 @@ RUN set -eux; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-dryrun.log 2>&1; then cat /tmp/bbot-dryrun.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
-    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
-           /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
+    # Keep the dependency installer's markers (the core-deps file in cache/ and
+    # cache/depsinstaller/): they are what makes the next scan skip
+    # install_core_deps() (apt/ansible), which the --network=none dry-run cannot do.
+    find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type d ! -name depsinstaller -exec rm -rf {} +; \
+    rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
@@ -736,8 +743,15 @@ RUN --network=none set -eux; \
     if ! HOME="$home" bbot --dry-run --no-deps -v -t example.com -m "$modules" --no-color >/tmp/bbot-offline.log 2>&1; then cat /tmp/bbot-offline.log; exit 1; fi; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
     rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py /tmp/check-bbot-dns-disabled-modules.py /tmp/dry-run-overrides.yml; \
-    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot \
-           /opt/bbot-deps/cache/* /opt/bbot-deps/temp/* \
+    rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
+    # Keep the dependency installer's markers (the core-deps file in cache/ and
+    # cache/depsinstaller/): they are what makes the next scan skip
+    # install_core_deps() (apt/ansible), which the --network=none dry-run cannot do.
+    find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type d ! -name depsinstaller -exec rm -rf {} +; \
+    if ! find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type f -print -quit | grep -q .; then \
+      echo "warning: the dependency-installer core-deps marker did not survive the cache cleanup; a runtime scan may retry install_core_deps()" >&2; \
+    fi; \
+    rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \

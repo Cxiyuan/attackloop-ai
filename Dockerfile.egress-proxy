@@ -38,8 +38,8 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2; \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
     groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin exec; \

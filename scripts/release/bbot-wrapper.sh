@@ -134,6 +134,11 @@ while [ "$i" -lt "$argc" ]; do
           # --config=value falls through to the value checks below.
           ;;
         --no-deps|--ignore-failed-deps)
+          case "$arg" in
+            *=*)
+              refuse "refusing $arg: $name is a flag and does not take a value"
+              ;;
+          esac
           # --no-deps is re-added exactly once below; --ignore-failed-deps is a
           # no-op without an installer and is mutually exclusive with --no-deps.
           continue
@@ -195,12 +200,13 @@ while [ "$i" -lt "$argc" ]; do
         refuse "refusing config value $value: it starts with '-', so bbot's argparse would read it as an option instead of a config value (--config=--in is --install-all-deps)"
         ;;
     esac
-    # bbot strips the key, so a leading or trailing space would let
-    # `-c ' deps.behavior=force_install'` past the deps.* check below. Refuse the
-    # whitespace instead of guessing which key it sets.
-    trimmed=$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-    if [ "$trimmed" != "$value" ]; then
-      refuse "refusing config value '$value' with leading or trailing whitespace: bbot strips it, so the wrapper cannot tell which option it sets"
+    # bbot strips the key with Python's str.strip(), which removes NBSP and every
+    # other Unicode space, not only what the C locale calls [[:space:]]. A sed check
+    # under LC_ALL=C misses `$'\u00a0deps.behavior=force_install'`, and bbot would
+    # still see deps.behavior after stripping. Ask a fixed interpreter (the same venv
+    # python that merges the config); if it cannot run, fail closed.
+    if ! "$bbot_python" -c 'import sys; value = sys.argv[1]; raise SystemExit(0 if value.strip() == value else 3)' "$value"; then
+      refuse "refusing config value '$value' with leading or trailing whitespace (including Unicode spaces): bbot strips it, so the wrapper cannot tell which option it sets"
     fi
     case "$value" in
       *'

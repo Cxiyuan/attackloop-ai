@@ -52,14 +52,12 @@ fail() {
 }
 
 # The wrapper classifies arguments against the table the image generates with
-# scripts/release/bbot-cli-options.py (bbot-cli-options.txt). This is that table as
-# extracted from bbot 2.8.4 by that script; it only has to contain the options the
-# test exercises plus the real ones the image passes.
-# The wrapper classifies arguments against the table the image generates with
-# scripts/release/bbot-cli-options.py, so the test generates it too, from a
-# synthetic bbot package that declares the CLI the image uses (including --no-color,
-# -om, -n and -y, which bbot 2.8.4 did not have). BBOT_CLI_OPTIONS_FILE can point the
-# test at a table generated from the real image bbot instead.
+# scripts/release/bbot-cli-options.py (from the bbot installed in the image, i.e.
+# 3.1.0), so the test generates the table the same way: from a synthetic bbot
+# package whose args.py declares the CLI the image uses, including --no-color, -om,
+# -n and -y, which the 2.8.4 source used for reference does not have.
+# BBOT_CLI_OPTIONS_FILE can point the test at a table generated from the real image
+# bbot instead.
 mkdir -p "$tmp/config" "$tmp/deps" "$tmp/bin"
 if [ -n "${BBOT_CLI_OPTIONS_FILE:-}" ]; then
   cp "$BBOT_CLI_OPTIONS_FILE" "$tmp/config/bbot-cli-options.txt"
@@ -92,7 +90,7 @@ def create_parser():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--exclude-cdn", "-ec", action="store_true")
-    p.add_argument("--custom-yara-rules", "-cy", action="store_true")
+    p.add_argument("--custom-yara-rules", "-cy")
     return p
 ARGS_PY
   if ! PYTHONPATH="$fake" "$python" "$here/bbot-cli-options.py" > "$tmp/config/bbot-cli-options.txt"; then
@@ -268,6 +266,35 @@ expect_refused "tab-prefixed deps key" -t example.com --config '	deps.behavior=f
 expect_refused "leading-space module key" -t example.com --config ' modules.a.b=1'
 expect_refused "trailing-space config value" -t example.com -c 'modules.a.b=1 '
 
+# 7d. A flag that takes no value must not be silently dropped with one attached.
+expect_refused "--no-deps=foo" -t example.com --no-deps=foo
+expect_refused "--ignore-failed-deps=foo" -t example.com --ignore-failed-deps=foo
+
+# 7e. bbot strips config keys with Python's str.strip(), which removes NBSP and
+#     other Unicode spaces. The check must not depend on the C locale.
+nbsp_value=$(printf '\302\240deps.behavior=force_install')
+rm -f "$args"
+LC_ALL=C HOME="$home" "$tmp/wrapper.sh" -t example.com -c "$nbsp_value" >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 2 ]; then
+  fail "NBSP-prefixed deps key under LC_ALL=C exited $status, want 2"
+fi
+if [ -f "$args" ]; then
+  fail "NBSP-prefixed deps key still ran bbot"
+fi
+if ! grep -q "refusing" "$tmp/err"; then
+  fail "NBSP-prefixed deps key did not print a refusal ($(cat "$tmp/err"))"
+fi
+
+# 7f. A space inside a value is legitimate and must survive.
+run_wrapper "$home" -t example.com -c 'modules.http.user_agent=Some Agent' >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 0 ]; then
+  fail "a config value with an internal space was refused (exit $status: $(cat "$tmp/err"))"
+elif ! grep -qx -- 'modules.http.user_agent=Some Agent' "$args"; then
+  fail "a config value with an internal space did not reach bbot (args: $(arg_line))"
+fi
+
 # 8. Config values that could inject argv are refused (B2): the wrapper re-emits
 #    them one per argument, so a newline would become extra bbot flags.
 newline_value=$(printf 'modules.foo=x\n--in\n--name')
@@ -313,10 +340,10 @@ if [ "$group" != "--no-deps --config modules.nuclei.templates=/opt/nuclei-templa
 fi
 
 # 11. Real multi-character short options that are not config stay untouched.
-run_wrapper "$home" -t example.com -cy -ec >"$tmp/out" 2>"$tmp/err" \
+run_wrapper "$home" -t example.com -cy rules.yar -ec >"$tmp/out" 2>"$tmp/err" \
   || fail "-cy/-ec run exited non-zero ($(cat "$tmp/err"))"
-if ! grep -qx -- '-cy' "$args" || ! grep -qx -- '-ec' "$args"; then
-  fail "-cy/-ec did not reach bbot (args: $(arg_line))"
+if ! grep -qx -- '-cy' "$args" || ! grep -qx -- 'rules.yar' "$args" || ! grep -qx -- '-ec' "$args"; then
+  fail "-cy rules.yar/-ec did not reach bbot (args: $(arg_line))"
 fi
 
 # 12. HOME unset or empty is fail-closed: bbot falls back to the real home and
