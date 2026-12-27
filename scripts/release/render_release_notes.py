@@ -21,6 +21,19 @@ import sys
 from pathlib import Path
 
 UPSTREAM_BASELINE = "ee55769"
+# The docs template is updated separately by the integration owner. Keep the
+# rendered notes truthful for this pipeline: the OCI tar never leaves the image
+# job, so image proof is the fingerprint + SBOM pair. The regex below replaces
+# the template's `- Artifacts:` line without touching other template text.
+ARTIFACTS_LINE = (
+    "- Artifacts: 5 target zips (`linux/amd64`, `linux/arm64`, `darwin/amd64`, "
+    "`darwin/arm64`, `windows/amd64`), for each of the 6 images a "
+    "`<image>.fingerprint.json` (OCI tar SHA-256 + every manifest/config/layer "
+    "and blob digest) and a CycloneDX SBOM, 1 source-tree SBOM, `SHA256SUMS`. "
+    "The OCI tar itself is never uploaded: the first dry-run ran into GitHub's "
+    "artifact quota with six multi-GB tars, and release assets stay well below "
+    "the 2 GiB per-file limit."
+)
 DEPENDENCY_FILES = [
     "go.mod",
     "go.sum",
@@ -32,8 +45,10 @@ DEPENDENCY_FILES = [
 VERIFY_TEMPLATE = """\
 - `sha256sum -c SHA256SUMS`
 - `gh attestation verify <artifact> --repo {repo}` (one file at a time; works for
-  zips, OCI archives, SBOM JSON files and SHA256SUMS itself)
-- SBOMs are CycloneDX JSON in `sbom/` (source tree and every OCI image archive)
+  zips, image fingerprint JSON files, SBOM JSON files and SHA256SUMS itself)
+- SBOMs are CycloneDX JSON (source tree and each image); each image's
+  `<image>.fingerprint.json` carries the OCI tar SHA-256 and every blob digest,
+  and no OCI tar is published
 - SLSA provenance attestations were created by the `release` workflow from the
   tagged commit; no image was pushed to a registry.
 """
@@ -162,6 +177,17 @@ def main() -> int:
         print(f"render-release-notes: missing template {template_path}", file=sys.stderr)
         return 1
     template = template_path.read_text(encoding="utf-8")
+    artifacts_match = re.search(r"^- Artifacts:.*$", template, flags=re.MULTILINE)
+    if artifacts_match is None:
+        print(
+            "render-release-notes: template has no '- Artifacts:' line",
+            file=sys.stderr,
+        )
+        return 1
+    # Only correct the old OCI-archive wording. If the integration owner
+    # already updated the template, keep their line.
+    if "OCI image archives" in artifacts_match.group(0):
+        template = template.replace(artifacts_match.group(0), ARTIFACTS_LINE, 1)
 
     gates_path = Path(args.gates)
     if not gates_path.is_absolute():
