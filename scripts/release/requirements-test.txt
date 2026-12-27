@@ -1,0 +1,25 @@
+# Python test-only requirements for scripts/release/ regression tests, run by the
+# `release scripts` CI job.
+#
+# Keep this in sync with requirements-runtime.lock: the PyYAML entry below is the
+# exact block from that lock (same version, same three hashes, generated from the
+# PyPI JSON API for CPython 3.12 on linux/amd64 and linux/arm64). The CI job
+# installs it with --require-hashes --only-binary=:all:, so a runner installs the
+# same bytes the image installs and a changed or missing hash fails the job.
+#
+# Deliberately additive: nothing here is used by the image, and no package is
+# added that the runtime lock does not already pin. Bump the lock first, then copy
+# the block.
+#
+# Install (CI does exactly this):
+#   pip install --no-cache-dir --only-binary=:all: --require-hashes \
+#       -r scripts/release/requirements-test.txt
+
+# pyyaml==6.0.2: 3 artifacts
+#   PyYAML-6.0.2-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
+#   PyYAML-6.0.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+#   pyyaml-6.0.2.tar.gz
+pyyaml==6.0.2 \
+    --hash=sha256:1f71ea527786de97d1a0cc0eacd1defc0985dcf6b3f17bb77dcfc8c34bec4dc5 \
+    --hash=sha256:80bab7bfc629882493af4aa31a4cfa43a4c57c83813253626916b8c7ada83476 \
+    --hash=sha256:d584d9ec91ad65861cc08d42e834324ef890a082e591037abe114850ff7bbc3e

@@ -147,5 +147,11 @@ Record the scan id and output path in the task so every fact is traceable.
 - Never mix passive (Mode P) and active modules in the same run.
 - Do not edit bbot's global config or secrets files; pass everything per scan
   via `-c` so runs stay reproducible.
+- `~/.config/bbot/bbot.yml` is partly image-owned: the bbot wrapper rewrites
+  `modules.gowitness`, `modules.medusa` and `modules.legba` on every invocation
+  (they point at the baked Chromium and at the local SecLists wordlists) and
+  leaves every other key alone, so an edit to one of those three keys is reverted
+  on the next run. The file as it was before the first rewrite is kept next to it
+  as `bbot.yml.artex-backup`.
 - If a scan's error.log shows a module failed, retry once without it instead
   of widening the scan.

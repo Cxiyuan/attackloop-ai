@@ -3,7 +3,8 @@
 # read-only, and nothing is published or uploaded.
 #
 # This workflow is the authoritative result for Go, web and the static checks
-# (gofmt/vet/test, typecheck/lint/unit/build, shellcheck, race, secret scan). It
+# (gofmt/vet/test, typecheck/lint/unit/build, shellcheck, race, secret scan,
+# release-script regressions). It
 # builds no container image: images are built, compared and scanned only by
 # .github/workflows/release.yml (a push to release-gates is its dry run), so image
 # evidence comes from there. A local `go build` or `docker build` is evidence for
@@ -250,3 +251,82 @@ jobs:
         # synthetic test fixtures and three reviewed false positives. A new
         # finding fails the job.
         run: bash scripts/release/scan-secrets.sh
+
+  release-scripts:
+    name: release scripts (bbot config merger regressions)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Nothing here writes bytecode into the tree or reads a user site dir.
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        # actions/setup-python v7.1.0 (commit 6d4fd22b20465ccc0f7354476588e8df7c9ca0e0,
+        # 2026-10-22, github.com/actions/setup-python). Same interpreter version
+        # the image runs; no tool cache download beyond the official release.
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: The test lock matches the runtime lock
+        # Anti-drift: the PyYAML entry must be the same version with the same
+        # hashes as the block the image installs. Bumping requirements-runtime.lock
+        # without copying the block here fails the job instead of testing against a
+        # PyYAML the image does not use.
+        run: |
+          python - <<'PY'
+          import sys
+
+
+          def pyyaml_block(path):
+              lines = open(path, encoding="utf-8").read().splitlines()
+              for i, line in enumerate(lines):
+                  if not line.startswith("pyyaml=="):
+                      continue
+                  version = line.split("==", 1)[1].rstrip(" \\").strip()
+                  hashes = []
+                  for follow in lines[i + 1:]:
+                      stripped = follow.strip().rstrip("\\").strip()
+                      if stripped.startswith("--hash="):
+                          hashes.append(stripped.split("=", 1)[1])
+                      else:
+                          break
+                  return version, sorted(hashes)
+              raise SystemExit(f"{path}: no pyyaml pin with hashes")
+
+
+          runtime = pyyaml_block("requirements-runtime.lock")
+          test = pyyaml_block("scripts/release/requirements-test.txt")
+          if runtime != test:
+              raise SystemExit(
+                  "scripts/release/requirements-test.txt drifted from "
+                  f"requirements-runtime.lock: {test} != {runtime}"
+              )
+          print("pyyaml", runtime[0], "with", len(runtime[1]), "hashes, in sync")
+          PY
+
+      - name: Install the locked PyYAML
+        # The image's PyYAML version and hashes, copied block-for-block from
+        # requirements-runtime.lock. --only-binary=:all: keeps the install to a
+        # wheel whose hash is in the lock (the linux/amd64 cp312 manylinux wheel),
+        # and --require-hashes refuses anything else. No apt package, no
+        # unbounded pip resolution.
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --disable-pip-version-check \
+            --only-binary=:all: --require-hashes \
+            -r scripts/release/requirements-test.txt
+          python -c 'import yaml, sys; print("pyyaml", yaml.__version__, "python", sys.version.split()[0])'
+
+      - name: Regression test the bbot config merger
+        # Exercises the upgrade path the image relies on: marker, image-owned
+        # modules only, backup of the original file, byte-for-byte idempotency and
+        # replacement of an unparseable config. No Docker build; the script only
+        # rewrites temp files.
+        run: python scripts/release/test-merge-bbot-config.py
