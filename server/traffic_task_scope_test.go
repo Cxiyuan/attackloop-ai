@@ -11,7 +11,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// With capture and automatic binding on by default, a worker's traffic tools
+// With capture and automatic binding switched on, a worker's traffic tools
 // must only see the calling task's exchanges, a triggered chat run must use its
 // server-owned source task scope, and automatic binding must reject foreign
 // traffic and foreign findings in both task and chat contexts.
@@ -20,6 +20,11 @@ func TestTrafficToolsAndBindingAreTaskScoped(t *testing.T) {
 	pg := s.m.pg
 	ctx := context.Background()
 	if _, err := pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingTrafficCapture, settingAgentTrafficBinding); err != nil {
+		t.Fatal(err)
+	}
+	// Both switches are off by default, so the binding this test needs is set
+	// explicitly rather than inherited from a default.
+	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

@@ -398,7 +398,7 @@ type Manager struct {
 	mu            sync.RWMutex
 	tasks         map[string]*Task
 	active        string
-	trafficOn     bool // traffic capture switch (defaultTrafficCapture; settings.traffic_capture)
+	trafficOn     bool // traffic capture switch, off by default (defaultTrafficCapture; settings.traffic_capture)
 	redteamOn     bool // red-team exploitation switch, off by default (settings.redteam_exploitation_enabled)
 	llmRecOn      bool // LLM recording switch (off by default; settings.llm_record)
 	// Web search switch and source (off by default; settings.web_search_*). brave-free needs braveKey; tavily needs tavilyKey;
@@ -500,14 +500,18 @@ const (
 	defaultConcurrencyLimit = 5
 )
 
-// Values of the two evidence settings while no value is saved. An HTTP finding
-// proves a goal only with captured traffic bound to it (prove_goal, the S1
-// verification of a finding), so an installation records traffic and lets agents
-// bind it unless the operator turns either off. Every reader of a missing value
-// uses these constants, so the settings page, the tools and the prompts agree.
+// Values of the two evidence settings while no value is saved. Recording an
+// agent's HTTP traffic keeps request and response bodies on disk and lets the
+// report agent read them, which costs tokens, so both switches are off until the
+// operator turns them on in System Settings: a missing value means off.
+//
+// An HTTP finding proves a goal only with captured traffic bound to it (prove_goal,
+// the S1 verification of a finding), so a task that needs that proof has to enable
+// them; the settings page and docs/local-models.md say so. Every reader of a missing
+// value uses these constants, so the settings page, the tools and the prompts agree.
 const (
-	defaultTrafficCapture      = true
-	defaultAgentTrafficBinding = true
+	defaultTrafficCapture      = false
+	defaultAgentTrafficBinding = false
 
 	// defaultRedteamExploitation is off: the capability that sends state-changing
 	// requests to a target is opt-in, per installation, by the operator.

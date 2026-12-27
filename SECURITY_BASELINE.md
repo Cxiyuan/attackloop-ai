@@ -16,6 +16,9 @@
 - `egress-guard` 必须显式设置 `EGRESS_MODE`；未设置即启动失败，空 scope 不再回退 `monitor`。
 - `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
 - runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
+- `traffic_capture` 与 `agent_traffic_binding` **默认关闭**：缺失、非法或不可读的值一律按
+  `false` 处理（`boolSettingOrFailClosed`），必须由操作员在系统设置显式开启。开启前的产品
+  行为是“不录制、不自动绑定”，符合第 4 节“本地流量录制必须明确告知并由操作员开启”。
 - 红队利用能力（WAF 绕过 / GetShell）由单一设置 `redteam_exploitation_enabled`
   控制，**默认关闭**，没有环境变量后门；读取失败一律 fail-closed 为 `false`。
   关闭时相关工具与提示词完全不存在，运行中关闭立即撤销（见第 0.1 节）。
@@ -25,7 +28,6 @@
 - `Dockerfile` 运行期的 pip 包（`requests`、`beautifulsoup4` 等）只固定版本，没有 `--require-hashes` 锁文件。
 - 全局 npm 安装的 Playwright 组件只固定版本，缺少完整性哈希或锁文件。
 - apt 软件包未按版本固定，只依赖发行版仓库的快照。
-- `traffic_capture` 默认仍为 `true`。需要改为显式开启，或在首次运行加入明确的操作员确认；这会改变产品行为和测试预期，需单独变更并跑全量测试。
 - 发布流水线（SBOM、SHA256、provenance/签名、可复现构建、上游差异审查）尚未重建。
 - CI 自动门禁目前只覆盖 `gofmt` / `go vet` / `go test -p 1` / `tsc --noEmit` /
   前端 lint 与构建（`.github/workflows/ci.yml`，action 按 commit SHA 固定、
