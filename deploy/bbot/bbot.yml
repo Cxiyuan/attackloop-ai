@@ -3,11 +3,12 @@
 #
 # The bbot wrapper (/usr/local/bin/bbot, built from scripts/release/bbot-wrapper.sh)
 # runs scripts/release/merge-bbot-config.py against $HOME/.config/bbot/bbot.yml on
-# every invocation. The merger deep-merges only the gowitness/medusa/legba module
-# entries below (the keys this image owns): image keys win, and operator sub-keys
-# the image does not set are preserved, as is the rest of the config. The old file
-# is backed up once to bbot.yml.artex-backup. A failed or unreadable merge is
-# fail-closed: the wrapper exits instead of scanning with the upstream URLs.
+# every invocation. The merger deep-merges the keys this image owns: the
+# gowitness/medusa/legba module entries below and the top-level `deps` block. Image
+# keys win, and operator sub-keys the image does not set are preserved, as is the
+# rest of the config. The old file is backed up once to bbot.yml.artex-backup. A
+# failed or unreadable merge is fail-closed: the wrapper exits instead of scanning
+# with the upstream URLs.
 # The merge rewrites the file from its YAML values, so comments in an existing
 # config are not kept; bbot.yml.artex-backup holds the original bytes.
 # This covers executor-run scans (HOME=/app/data/exec-home), not only root, and

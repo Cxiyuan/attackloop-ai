@@ -5,23 +5,27 @@ The build-time check runs against the bbot installed in the image (bbot 3.1.0 fr
 requirements-bbot.lock). That wheel is not available outside the image, so this
 test builds a synthetic bbot package that mirrors the metadata the checker reads
 (bbot/defaults.yml, bbot/modules/*.py class-level watched_events, including a
-subpackage module and a suite directory) and asserts the checker's verdicts.
+nested package and a module directory with helper files) and asserts the checker's
+verdicts.
 
 Cases:
 
-- the repository's dry-run config (deploy/bbot/bbot.yml plus
-  deploy/bbot/dry-run-overrides.yml, concatenated exactly as the Dockerfile does)
-  is accepted for the image module list;
+- the repository's dry-run config (deploy/bbot/bbot.yml with
+  deploy/bbot/dry-run-overrides.yml applied through merge-bbot-config.py
+  --overrides, exactly as the Dockerfile builds it) is accepted for the image
+  module list;
 - dropping `speculate: false` fails and names speculate, i.e. the CI failure this
   checker exists to prevent;
 - a hypothetical new default-enabled internal module that watches DNS_NAME fails
   and names the exact key to add;
 - leaving dnsresolve enabled while dns.disable is true fails, because bbot would
   soft-fail its setup and the strict log checker rejects that record;
-- an internal module inside a nested package (bbot loads bbot/modules/internal
-  recursively) is found and checked like a top-level one;
-- a suite member (a lightfuzz submodule) that watches DNS_NAME fails the check for
-  the suite name, because bbot expands the suite and bakes every member;
+- a module in a nested package (bbot/modules/internal/pkg/) is NOT treated as an
+  internal module: bbot types a module by the directory it walks, and only files
+  directly in bbot/modules/internal are `internal`; requesting it with -m does
+  check it, because then bbot enables it;
+- a helper file next to a module (lightfuzz/submodules/*.py) is not treated as a
+  module, because bbot enables modules by file stem only;
 - portscan in the -m list fails;
 - an unknown module name fails instead of being skipped;
 - a config without dns.disable: true is refused.
@@ -41,6 +45,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts" / "release" / "check-bbot-dns-disabled-modules.py"
+MERGE = ROOT / "scripts" / "release" / "merge-bbot-config.py"
 IMAGE_CONFIG = ROOT / "deploy" / "bbot" / "bbot.yml"
 OVERRIDES = ROOT / "deploy" / "bbot" / "dry-run-overrides.yml"
 MODULES = "wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs,fingerprintx,legba,medusa,nuclei"
@@ -112,22 +117,37 @@ def build_fake_bbot(tmpdir: pathlib.Path) -> pathlib.Path:
     return tmpdir
 
 
-def dry_run_config(tmpdir: pathlib.Path, extra: str = "") -> pathlib.Path:
-    """The throwaway config, built the way the Dockerfile builds it."""
-    text = IMAGE_CONFIG.read_text(encoding="utf-8") + OVERRIDES.read_text(encoding="utf-8") + extra
-    path = tmpdir / "bbot.yml"
-    path.write_text(text, encoding="utf-8")
-    return path
+def dry_run_config(tmpdir, extra=None, drop=(), name="bbot.yml"):
+    """The throwaway config, built the way the Dockerfile builds it.
 
-
-def overrides_without(key_line: str) -> str:
-    """The override file with one top-level key removed (to provoke a failure)."""
-    kept = [
-        line
-        for line in OVERRIDES.read_text(encoding="utf-8").splitlines()
-        if line.strip() != key_line
-    ]
-    return "\n".join(kept) + "\n"
+    deploy/bbot/bbot.yml is merged into a fresh $HOME config through
+    merge-bbot-config.py --overrides, so the test exercises the same structured
+    merge the image uses instead of concatenating YAML text. `extra` keys are added
+    to the overrides and `drop` removes override keys, to provoke failures.
+    """
+    overrides = yaml.safe_load(OVERRIDES.read_text(encoding="utf-8"))
+    assert isinstance(overrides, dict), "dry-run overrides are not a mapping"
+    for key in drop:
+        overrides.pop(key, None)
+    if extra:
+        overrides.update(extra)
+    override_path = tmpdir / f"{name}.overrides.yml"
+    override_path.write_text(yaml.safe_dump(overrides, sort_keys=False), encoding="utf-8")
+    config = tmpdir / name
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(MERGE),
+            str(IMAGE_CONFIG),
+            str(config),
+            "--overrides",
+            str(override_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"merger failed: {proc.stderr.strip()}"
+    return config
 
 
 def check(pythonpath: pathlib.Path, modules: str, config: pathlib.Path) -> subprocess.CompletedProcess:
@@ -166,7 +186,7 @@ def main() -> int:
         assert "excavate" in enabled, f"internal modules must be covered: {proc.stdout.strip()}"
 
         # 2. Without `speculate: false` the check fails and names speculate.
-        no_speculate = dry_run_config(tmpdir, "\nspeculate: true\n")
+        no_speculate = dry_run_config(tmpdir, {"speculate": True}, name="no-speculate.yml")
         proc = check(package_root, MODULES, no_speculate)
         assert proc.returncode == 1, f"expected failure without speculate: false, got {proc.returncode}"
         assert "speculate" in proc.stderr, proc.stderr
@@ -181,18 +201,14 @@ def main() -> int:
         assert "newdns" in proc.stderr, proc.stderr
 
         # 4. Disabling that module in the config makes it pass again.
-        newdns_off = dry_run_config(tmpdir, "\nnewdns: false\n")
+        newdns_off = dry_run_config(tmpdir, {"newdns": False}, name="newdns-off.yml")
         proc = check(package_root, MODULES, newdns_off)
         assert proc.returncode == 0, proc.stderr
 
         # 4b. Leaving dnsresolve enabled fails: bbot soft-fails its setup while
         # dns.disable is true and the strict log checker rejects "Setup soft-failed".
-        resolver_on = tmpdir / "resolver-on.yml"
-        resolver_on.write_text(
-            IMAGE_CONFIG.read_text(encoding="utf-8")
-            + overrides_without("dnsresolve: false")
-            + "newdns: false\n",
-            encoding="utf-8",
+        resolver_on = dry_run_config(
+            tmpdir, {"newdns": False}, drop=("dnsresolve",), name="resolver-on.yml"
         )
         proc = check(package_root, MODULES, resolver_on)
         assert proc.returncode == 1, f"an enabled dnsresolve must fail the check, got {proc.returncode}"
@@ -223,9 +239,11 @@ def main() -> int:
         assert proc.returncode == 2, f"expected usage exit for one argument, got {proc.returncode}"
         assert "usage:" in proc.stderr, proc.stderr
 
-        # 9. An internal module inside a nested package is found and checked: bbot
-        #    walks bbot/modules/internal recursively, so a subpackage module is
-        #    enabled by default exactly like a top-level one.
+        # 9. A module in a nested package is NOT an internal module: bbot adds every
+        #    directory it walks as its own module_dir and types the modules in it by
+        #    that directory's name, so only files directly in bbot/modules/internal
+        #    are `internal` (and therefore enabled by default). A nested file is a
+        #    scan module, so the check must stay quiet until it is requested.
         nested = package_root / "bbot" / "modules" / "internal" / "subpkg"
         nested.mkdir()
         (nested / "__init__.py").write_text("", encoding="utf-8")
@@ -234,22 +252,29 @@ def main() -> int:
             encoding="utf-8",
         )
         proc = check(package_root, MODULES, newdns_off)
-        assert proc.returncode == 1, "a nested internal module watching DNS_NAME must fail the check"
-        assert "nested" in proc.stderr, proc.stderr
-        nested_off = dry_run_config(tmpdir, "\nnewdns: false\nnested: false\n")
-        proc = check(package_root, MODULES, nested_off)
-        assert proc.returncode == 0, proc.stderr
+        assert proc.returncode == 0, (
+            "a module in a nested package is a scan module, not an internal one, and "
+            f"must not be checked until it is requested: {proc.stderr}"
+        )
 
-        # 10. A suite member that watches DNS_NAME fails for the suite name: bbot
-        #     expands the suite and preset.bake() checks every member.
+        # 9b. Requesting that module with -m does check it, because bbot enables it
+        #     then and preset.bake() validates it.
+        proc = check(package_root, MODULES + ",nested", newdns_off)
+        assert proc.returncode == 1, "a requested scan module watching DNS_NAME must fail"
+        assert "nested" in proc.stderr, proc.stderr
+
+        # 10. A helper file next to a module is not a module: bbot names modules by
+        #     file stem and only enables the ones its loader preloads, so a fuzzer
+        #     under lightfuzz/submodules/ does not make `-m lightfuzz` depend on DNS.
         members = package_root / "bbot" / "modules" / "lightfuzz" / "submodules"
         members.mkdir(parents=True)
         (members / "member.py").write_text(
             'class member(BaseModule):\n    watched_events = ["DNS_NAME"]\n', encoding="utf-8"
         )
-        proc = check(package_root, MODULES, nested_off)
-        assert proc.returncode == 1, "a suite member watching DNS_NAME must fail the check"
-        assert "lightfuzz" in proc.stderr, proc.stderr
+        proc = check(package_root, MODULES, newdns_off)
+        assert proc.returncode == 0, (
+            f"a helper file inside a module directory must not be treated as a module: {proc.stderr}"
+        )
 
     print("check-bbot-dns-disabled-modules tests: PASS")
     return 0

@@ -72,27 +72,22 @@ def bbot_package_dir() -> pathlib.Path:
 
 
 def module_files(root: pathlib.Path, name: str) -> list:
-    """Return the source file(s) that define the module, at any package depth.
+    """Return the source file that defines the module, at any package depth.
 
-    A module can be a single file, a package (bbot's internal modules and the
-    deadly/ subpackage), or a suite directory whose members are separate files
-    (lightfuzz). Suite members are included: bbot expands a suite into its members
-    and preset.bake() checks every one of them, so a member that watches DNS_NAME
-    fails the bake just like the suite module itself would.
+    bbot names a module after its file stem, so `deadly/legba.py` is the module
+    `legba` and `lightfuzz/lightfuzz.py` is `lightfuzz`. Only that file is read:
+    helper files next to it (`lightfuzz/submodules/*.py`, `internal/base.py`) are
+    not modules bbot enables by name, and the modules bbot does expand from a
+    request are validated by preset.bake() when the real dry-run runs.
     """
     candidates = [
         root / f"{name}.py",
         root / name / f"{name}.py",
         root / name / "__init__.py",
     ]
-    found = {path for path in candidates if path.is_file()}
-    directory = root / name
-    if directory.is_dir():
-        found.update(
-            path for path in directory.rglob("*.py") if path.name != "__init__.py"
-        )
+    found = [path for path in candidates if path.is_file()]
     if found:
-        return sorted(found)
+        return found
     return sorted(root.rglob(f"{name}.py"))
 
 
@@ -118,12 +113,15 @@ def watched_events(paths: list) -> set:
 
 
 def internal_module_names(package: pathlib.Path) -> list:
-    """Every internal module bbot would load, including nested packages.
+    """The internal modules bbot enables by default.
 
-    bbot's module loader walks bbot/modules/internal recursively, so the check must
-    too: a subpackage module that watches DNS_NAME is enabled by default exactly
-    like a top-level one. __init__.py is a package marker and bbot/modules/internal/
-    base.py is the shared base class, so neither is a module.
+    bbot's loader adds every directory it walks as its own `module_dir`, and the
+    module type is decided by that directory's name only (`output`/`internal` are
+    typed, everything else is a scan module). So exactly the files directly in
+    bbot/modules/internal are internal; a file in a nested package such as
+    bbot/modules/internal/pkg/ is typed `scan` by bbot and is not enabled unless it
+    is requested. `__init__.py` is a package marker and `base.py` is the shared base
+    class, so neither is a module.
     """
     directory = package / INTERNAL_DIR
     if not directory.is_dir():
@@ -132,13 +130,11 @@ def internal_module_names(package: pathlib.Path) -> list:
             "bbot/modules/internal to find the default-enabled modules and must be updated "
             "if this bbot version moved them"
         )
-    names = set()
-    for path in sorted(directory.rglob("*.py")):
-        if path.name == "__init__.py":
-            continue
-        if path.parent == directory and path.stem == INTERNAL_BASE:
-            continue
-        names.add(path.stem)
+    names = {
+        path.stem
+        for path in sorted(directory.glob("*.py"))
+        if path.name != "__init__.py" and path.stem != INTERNAL_BASE
+    }
     if not names:
         fail(f"no internal module sources found under {directory}")
     return sorted(names)
