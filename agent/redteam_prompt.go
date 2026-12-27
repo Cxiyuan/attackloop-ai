@@ -150,7 +150,13 @@ func redteamFootholdOverview(tsx *ToolSet) []map[string]any {
 		// The session row is the source of truth for the state. A fact is only the
 		// record of a verification, so a crash between the two writes (or a closing
 		// record that could not be written) cannot make a closed session look active.
-		sess, serr := handle.GetRedteamSession(ctx, p.SessionID)
+		readSession := handle.GetRedteamSession
+		if hook := redteamEvidenceHooks.FootholdSessionRead; hook != nil {
+			// Test seam: a transient read failure must not consume this session's one
+			// slot, so the next fact for the same session is tried again.
+			readSession = hook
+		}
+		sess, serr := readSession(ctx, p.SessionID)
 		if serr != nil || sess == nil {
 			// A session that cannot be read is not reported: guessing would be worse than
 			// saying nothing. It is deliberately not marked seen either, so "seen" means

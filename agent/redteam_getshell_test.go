@@ -2173,8 +2173,12 @@ func TestRedteamFootholdFactForSessionReportsAQueryFailure(t *testing.T) {
 	store := handle.Exploration(task.ExplorationID)
 	t.Cleanup(func() {
 		fresh := testDB(t)
-		_ = fresh.DeleteTask(task.ID)
-		_ = fresh.Close()
+		if err := fresh.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup: delete task %d: %v", task.ID, err)
+		}
+		if err := fresh.Close(); err != nil {
+			t.Errorf("cleanup: close the fresh handle: %v", err)
+		}
 	})
 	if err := handle.Close(); err != nil {
 		t.Fatalf("close the db handle: %v", err)
@@ -2189,8 +2193,9 @@ func TestRedteamFootholdFactForSessionReportsAQueryFailure(t *testing.T) {
 
 // The retire fallback must keep the record it is about to record: an AddNode whose COMMIT
 // was uncertain can return an error and still have written the closing fact, so dismissing
-// every live fact would leave the open-time "active" one as the newest and the overview
-// would go back to reporting a session that no longer exists.
+// every live fact would erase the one record that matches the session row. The overview's
+// state comes from the row, so what this protects is the fact ledger's own consistency —
+// a fact must not keep describing a session as active after it closed.
 func TestRedteamRetireStaleFootholdFactsKeepsTheRecordedState(t *testing.T) {
 	store := guardTaskStore(t)
 	const sessionID int64 = 909
@@ -2220,6 +2225,68 @@ func TestRedteamRetireStaleFootholdFactsKeepsTheRecordedState(t *testing.T) {
 	}
 	if got := nodeState(t, store, otherSession); got != "confirmed" {
 		t.Fatalf("another session's fact state = %q, want it left alone", got)
+	}
+}
+
+// An empty keepState is the defensive branch (the single call site always passes the
+// settlement state): it retires every live fact of the session, so a caller that omits the
+// state can never leave an "active" record behind.
+func TestRedteamRetireStaleFootholdFactsWithNoKeepState(t *testing.T) {
+	store := guardTaskStore(t)
+	const sessionID int64 = 911
+	openTime := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateActive,
+	}, "confirmed")
+	closing := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateClosed,
+	}, "confirmed")
+
+	settler := redteamSettler{handle: store.DB(), store: store, origin: "system"}
+	retired, err := settler.retireStaleFootholdFacts(sessionID, "")
+	if err != nil {
+		t.Fatalf("retireStaleFootholdFacts: %v", err)
+	}
+	if retired != 2 {
+		t.Fatalf("retired = %d, want every live fact of the session", retired)
+	}
+	for _, id := range []int64{openTime, closing} {
+		if got := nodeState(t, store, id); got != factRetiredState {
+			t.Fatalf("fact %d state = %q, want %q", id, got, factRetiredState)
+		}
+	}
+}
+
+// Every fact that already states keepState is kept, not just the newest one: an uncertain
+// commit can have landed a closing record while a second one was already present, and
+// dismissing either would lose a record that matches the session row.
+func TestRedteamRetireStaleFootholdFactsKeepsEveryMatchingState(t *testing.T) {
+	store := guardTaskStore(t)
+	const sessionID int64 = 912
+	active := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateActive,
+	}, "confirmed")
+	closingA := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateClosed,
+	}, "confirmed")
+	closingB := addGuardNode(t, store, db.KindFact, map[string]any{
+		"subtype": db.FactSubtypeFoothold, "session_id": sessionID, "state": db.RedteamStateClosed,
+	}, "confirmed")
+
+	settler := redteamSettler{handle: store.DB(), store: store, origin: "system"}
+	retired, err := settler.retireStaleFootholdFacts(sessionID, db.RedteamStateClosed)
+	if err != nil {
+		t.Fatalf("retireStaleFootholdFacts: %v", err)
+	}
+	if retired != 1 {
+		t.Fatalf("retired = %d, want only the active fact", retired)
+	}
+	if got := nodeState(t, store, active); got != factRetiredState {
+		t.Fatalf("active fact state = %q, want %q", got, factRetiredState)
+	}
+	for _, id := range []int64{closingA, closingB} {
+		if got := nodeState(t, store, id); got != "confirmed" {
+			t.Fatalf("closing fact %d state = %q, want it left live", id, got)
+		}
 	}
 }
 
