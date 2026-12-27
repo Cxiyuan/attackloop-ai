@@ -15,7 +15,10 @@
 set -euo pipefail
 
 SHELLCHECK_VERSION="v0.12.0"
-SHELLCHECK_ASSET="shellcheck-${SHELLCHECK_VERSION#v}.linux.x86_64.tar.xz"
+# Unlike most projects, shellcheck keeps the `v` in the asset name and in the
+# directory inside it: the file is `shellcheck-v0.12.0.linux.x86_64.tar.xz`, so
+# stripping the prefix here answers 404 from the release download URL.
+SHELLCHECK_ASSET="shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
 SHELLCHECK_SHA256="28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
 SHELLCHECK_URL="https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/${SHELLCHECK_ASSET}"
 
@@ -39,8 +42,8 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
   --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$SHELLCHECK_ASSET" "$SHELLCHECK_URL"
 printf '%s  %s\n' "$SHELLCHECK_SHA256" "$tmp/$SHELLCHECK_ASSET" | sha256sum -c -
-tar -xJf "$tmp/$SHELLCHECK_ASSET" -C "$tmp" "shellcheck-${SHELLCHECK_VERSION#v}/shellcheck"
-install -m 0755 "$tmp/shellcheck-${SHELLCHECK_VERSION#v}/shellcheck" "$dest/shellcheck"
+tar -xJf "$tmp/$SHELLCHECK_ASSET" -C "$tmp" "shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+install -m 0755 "$tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$dest/shellcheck"
 
 if [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$dest" >> "$GITHUB_PATH"
