@@ -20,15 +20,45 @@ FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ENV NEXT_TELEMETRY_DISABLED=1
+# Bound every registry fetch: five retries with a 10s..120s backoff and a 120s
+# per-request timeout, so a stalled connection fails the step instead of hanging it
+# (a release run once sat in `npm ci` for 75 minutes before it was cancelled). The
+# same values are passed on the command line below so the build log records them.
+ENV npm_config_fetch_retries=5 npm_config_fetch_retry_mintimeout=10000 \
+    npm_config_fetch_retry_maxtimeout=120000 npm_config_fetch_timeout=120000
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 # Cache mounts keep npm, Next.js and Go caches between builds, so an update
 # recompiles only what changed. They are not part of the image.
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts \
-    && rm -rf /root/.npm/_logs
+#
+# timeout(1) caps the whole step; a failure removes node_modules and retries once,
+# and a second failure fails the build. Nothing here is skipped or ignored.
+RUN --mount=type=cache,target=/root/.npm set -eux; \
+    attempt=0; \
+    while :; do \
+      attempt=$((attempt + 1)); \
+      if timeout -k 30 900 npm ci --ignore-scripts --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-timeout=120000; then \
+        break; \
+      fi; \
+      rm -rf node_modules; \
+      if [ "$attempt" -ge 2 ]; then echo "npm ci failed on attempt $attempt" >&2; exit 1; fi; \
+      echo "npm ci failed on attempt $attempt; removed node_modules and retrying" >&2; \
+    done; \
+    rm -rf /root/.npm/_logs
 COPY web/ ./
-RUN --mount=type=cache,target=/src/web/.next/cache npm run build:static \
-    && rm -rf /root/.npm/_logs
+# Same bound for the Next.js build: 1800s cap, one retry after clearing .next/out.
+RUN --mount=type=cache,target=/src/web/.next/cache set -eux; \
+    attempt=0; \
+    while :; do \
+      attempt=$((attempt + 1)); \
+      if timeout -k 60 1800 npm run build:static; then \
+        break; \
+      fi; \
+      rm -rf .next out; \
+      if [ "$attempt" -ge 2 ]; then echo "npm run build:static failed on attempt $attempt" >&2; exit 1; fi; \
+      echo "npm run build:static failed on attempt $attempt; removed .next and out and retrying" >&2; \
+    done; \
+    rm -rf /root/.npm/_logs
 
 # ------------------------------------------------------------- Go binary ---
 # Pinned to the exact Go release go.mod requires. The official image sets
@@ -40,7 +70,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# go mod download reaches the Go module proxy; cap it so a stalled fetch fails fast.
+RUN timeout -k 30 1200 go mod download
 COPY . .
 # Reuse the frontend built above; build.sh skips its own frontend step.
 COPY --from=web /src/web/out ./server/webui/dist
@@ -138,8 +169,8 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
       ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
       git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
@@ -165,7 +196,7 @@ RUN set -eux; \
     mkdir -p /out; \
     fetch() { base="$1"; asset="$2"; want="$3"; name="$4"; want_bytes="${5:-}"; \
       rm -rf /tmp/t; mkdir -p /tmp/t/x; \
-      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 "$base/$asset" -o "/tmp/t/$asset"; \
+      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 "$base/$asset" -o "/tmp/t/$asset"; \
       if [ -n "$want_bytes" ]; then \
         got_bytes="$(wc -c < "/tmp/t/$asset" | tr -d ' ')"; \
         if [ "$got_bytes" != "$want_bytes" ]; then echo "size mismatch for $asset: want $want_bytes got $got_bytes" >&2; exit 1; fi; \
@@ -179,7 +210,7 @@ RUN set -eux; \
       rm -rf /tmp/t; }; \
     fetch_raw() { url="$1"; want="$2"; name="$3"; want_bytes="$4"; \
       rm -rf /tmp/t; mkdir -p /tmp/t; \
-      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 "$url" -o "/tmp/t/$name"; \
+      curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 "$url" -o "/tmp/t/$name"; \
       if [ -z "$want" ]; then echo "no pinned digest for $name" >&2; exit 1; fi; \
       got_bytes="$(wc -c < "/tmp/t/$name" | tr -d ' ')"; \
       if [ "$got_bytes" != "$want_bytes" ]; then echo "size mismatch for $name: want $want_bytes got $got_bytes" >&2; exit 1; fi; \
@@ -207,7 +238,7 @@ RUN set -eux; \
       "legba-${LEGBA_VERSION}-linux-${LEGBA_ARCH}.tar.gz" "$LEGBA_SUM" legba "$LEGBA_BYTES"; \
     fetch_raw "$gh/sensepost/gowitness/releases/download/${GOWITNESS_VERSION}/gowitness-${GOWITNESS_VERSION}-linux-${PD_ARCH}" \
       "$GOWITNESS_SUM" gowitness "$GOWITNESS_BYTES"; \
-    git clone --quiet --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
+    timeout -k 30 900 git clone --quiet --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     commit="$(git -C /opt/sqlmap rev-parse HEAD)"; \
     if [ "$commit" != "$SQLMAP_COMMIT" ]; then echo "sqlmap commit mismatch: want $SQLMAP_COMMIT got $commit" >&2; exit 1; fi; \
     rm -rf /opt/sqlmap/.git
@@ -227,7 +258,7 @@ RUN set -eux; \
 ARG NUCLEI_TEMPLATES_VERSION=v10.5.1
 ARG NUCLEI_TEMPLATES_COMMIT=79fb682760ab3d5b0e22afbb44709353cbebf023
 RUN set -eux; \
-    git clone --quiet --depth 1 --branch "$NUCLEI_TEMPLATES_VERSION" \
+    timeout -k 30 900 git clone --quiet --depth 1 --branch "$NUCLEI_TEMPLATES_VERSION" \
       https://github.com/projectdiscovery/nuclei-templates /opt/nuclei-templates; \
     commit="$(git -C /opt/nuclei-templates rev-parse HEAD)"; \
     if [ "$commit" != "$NUCLEI_TEMPLATES_COMMIT" ]; then echo "nuclei-templates commit mismatch: want $NUCLEI_TEMPLATES_COMMIT got $commit" >&2; exit 1; fi; \
@@ -273,8 +304,8 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
       ca-certificates=20250419~deb12u2 ripgrep=13.0.0-4+b2 curl=7.88.1-10+deb12u15 \
       wget=1.21.3-1+deb12u1 vim=2:9.0.1378-2+deb12u2 git=1:2.39.5-0+deb12u3 \
       jq=1.6-2.1+deb12u3 unzip=6.0-28+deb12u1 xz-utils=5.4.1-1+deb12u2 \
@@ -311,7 +342,7 @@ RUN set -eux; \
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
 # not in the file. The lock covers CPython 3.12 wheels for linux/amd64 and arm64.
 COPY requirements-runtime.lock /tmp/requirements-runtime.lock
-RUN pip install --no-cache-dir --no-compile --only-binary=:all: --break-system-packages --require-hashes \
+RUN timeout -k 30 1800 pip install --no-cache-dir --no-compile --only-binary=:all: --break-system-packages --require-hashes \
       -r /tmp/requirements-runtime.lock \
     && rm -f /tmp/requirements-runtime.lock \
     && rm -rf /root/.cache/pip /tmp/pip-* \
@@ -331,7 +362,7 @@ RUN set -eux; \
     esac; \
     base="https://nodejs.org/dist/v${NODE_VERSION}"; \
     asset="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$base/$asset" -o "/tmp/$asset"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 "$base/$asset" -o "/tmp/$asset"; \
     [ -n "$want" ] || { echo "no pinned digest for $asset" >&2; exit 1; }; \
     got="$(sha256sum "/tmp/$asset" | cut -d' ' -f1)"; \
     if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
@@ -459,9 +490,9 @@ COPY scripts/release/bbot-cli-options.py /tmp/bbot-cli-options.py
 # the pinned apt package installed earlier in this stage.
 RUN set -eux; \
     python -m venv /opt/bbot; \
-    sh /tmp/install-bbot-base.sh /opt/bbot/bin/python /tmp/requirements-bbot.lock; \
-    /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes --no-build-isolation -r /tmp/requirements-bbot-meteorjson.lock; \
-    sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
+    timeout -k 60 3600 sh /tmp/install-bbot-base.sh /opt/bbot/bin/python /tmp/requirements-bbot.lock; \
+    timeout -k 30 900 /opt/bbot/bin/pip install --no-cache-dir --no-compile --require-hashes --no-build-isolation -r /tmp/requirements-bbot-meteorjson.lock; \
+    timeout -k 30 1800 sh /tmp/install-bbot-modules.sh /opt/bbot/bin/python /tmp/requirements-bbot-modules.lock; \
     /opt/bbot/bin/python -c 'import importlib.metadata as m; assert m.version("wordninja") == "2.0.0"; assert m.version("pluginbase") == "1.0.1"; assert m.version("setuptools") == "84.2.1"; assert m.version("wheel") == "0.48.0"'; \
     rm -f /tmp/requirements-bbot.lock /tmp/requirements-bbot-meteorjson.lock /tmp/requirements-bbot-modules.lock /tmp/install-bbot-modules.sh /tmp/install-bbot-base.sh; \
     rm -rf /root/.cache/pip /tmp/pip-*; \
@@ -535,7 +566,7 @@ COPY deploy/playwright/package.json deploy/playwright/package-lock.json \
 RUN set -eux; \
     cd /opt/playwright-tools; \
     node -e 'const p=require("/opt/playwright-tools/package.json"); const want={"@playwright/cli":process.env.PLAYWRIGHT_CLI_VERSION,"@playwright/mcp":process.env.PLAYWRIGHT_MCP_VERSION,"playwright":process.env.PLAYWRIGHT_VERSION}; for (const name of Object.keys(want)) { if (p.dependencies[name]!==want[name]) { throw new Error("package.json pins "+name+"@"+p.dependencies[name]+", Dockerfile ARG is "+want[name]); } }'; \
-    npm ci --ignore-scripts --no-audit --no-fund; \
+    timeout -k 30 900 npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-timeout=120000; \
     rm -rf /root/.npm/_logs /root/.npm/_cacache; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/cli/package.json").version')" = "$PLAYWRIGHT_CLI_VERSION"; \
     test "$(node -p 'require("/opt/playwright-tools/node_modules/@playwright/mcp/package.json").version')" = "$PLAYWRIGHT_MCP_VERSION"; \
@@ -548,7 +579,7 @@ RUN set -eux; \
     echo "playwright-core loaded by @playwright/mcp: $mcp_core"; \
     test -f "$mcp_core/cli.js"; \
     export MCP_PLAYWRIGHT_CORE="$mcp_core"; \
-    sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
+    timeout -k 60 1800 sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
       sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'; \
     rm -f /tmp/playwright-archive-server.log
 
@@ -561,7 +592,7 @@ RUN set -eux; \
 COPY deploy/retire/package.json deploy/retire/package-lock.json /opt/retire/
 RUN set -eux; \
     cd /opt/retire; \
-    npm ci --ignore-scripts --no-audit --no-fund; \
+    timeout -k 30 900 npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-timeout=120000; \
     rm -rf /root/.npm/_logs /root/.npm/_cacache; \
     test "$(node -p 'require("/opt/retire/node_modules/retire/package.json").version')" = "5.3.0"; \
     ln -sf /opt/retire/node_modules/.bin/retire /usr/local/bin/retire; \
@@ -608,7 +639,7 @@ COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
 RUN set -eux; \
     install -d -o 0 -g 10001 -m 0755 /opt/bbot-deps/data; \
     install -d -o 0 -g 0 -m 0755 /opt/bbot-config; \
-    sh /tmp/fetch-data.sh /tmp/data-lock.env /opt/bbot-deps/data; \
+    timeout -k 30 900 sh /tmp/fetch-data.sh /tmp/data-lock.env /opt/bbot-deps/data; \
     install -o 0 -g 0 -m 0644 /tmp/bbot-modules.yml /opt/bbot-config/bbot.yml; \
     rm -f /tmp/data-lock.env /tmp/fetch-data.sh /tmp/bbot-modules.yml; \
     test -s /opt/bbot-deps/data/seclists/snmp-communities.txt; \
