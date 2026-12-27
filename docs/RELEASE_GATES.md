@@ -318,13 +318,19 @@ bash scripts/release/scan-secrets.sh
 9. **B1 未关闭，QA5/B2 修复已入库待证明**：`dns.disable`/`speculate: false`/
    `dnsresolve: false`、overrides 结构化 merge 已入库，run 52166926026 中 **main build 1 已
    success**（`[ERRR] ... speculate` 与 `Setup soft-failed for dnsresolve` 都不再出现）。
-   73c8f05 又改掉 QA 指出的问题：wrapper 不再做字符串匹配，改为从已安装 bbot 源码生成**精确
-   选项表**（`scripts/release/bbot-cli-options.py`，含 required-option 断言），`--in`/`--confi`/
-   `-vc` 等缩写与组合短选项一律 exit 2；config 值含换行/控制字符/空值、`--`、`deps.*` 全部拒绝；
-   `BBOT_SHARED_DEPS_DIR` 固定为 `/opt/bbot-deps`；`BBOT_TESTING`/`BBOT_TEST_CONFIG_DIR` 被 unset；
-   HOME 空/unset fail-closed；checker 按 bbot loader 语义只认 internal 顶层文件。
+   73c8f05 与 19e933e 又改掉后续 QA 指出的问题：wrapper 不再做字符串匹配，改为从已安装
+   bbot 源码（`args.py`，只读）生成**精确选项表**（`scripts/release/bbot-cli-options.py`，
+   REQUIRED 覆盖 `--no-color`/`-om`/`-n`，测试表由生成器产出），`--in`/`--confi`/`-vc` 等缩写
+   与组合短选项一律 exit 2；config 值以 `-` 开头、带前后空白、含换行/控制字符、为空、`--`、
+   `deps.*` 全部拒绝；`BBOT_SHARED_DEPS_DIR` 固定为 `/opt/bbot-deps`；`BBOT_TESTING`/
+   `BBOT_TEST_CONFIG_DIR` 被 unset；HOME 空/unset fail-closed；image-owned 输入移到
+   `/opt/bbot-config`（root:root 0755、文件 0644，executor 不可替换）；checker 按 bbot loader
+   语义只认 internal 顶层文件。
    **仍未由该 HEAD 的双 CI 与 main dry-run 证明**，要确认三件事：生成的选项表含 bbot 3.1.0 的
    `--no-color`、普通位置参数（trailing args）不被吞掉、dnsresolve 的 soft-fail 不再出现。
+   另外 dry-run 52166926026 的 `image main build 2` 卡在 web stage 的 `npm ci` 约 75 分钟后被
+   手动取消（同一次 run 里 main build 1 与其余 11 个镜像、binaries、compare-binaries 均
+   success），B 正在为 `npm ci` 加 fetch 超时/重试。
 10. **M2 已合并但有重大问题**：`release-scripts` job 已绿（run 52154369802/52154373860），
    但 QA 指出 M2-1（image-owned 模块的**子键**语义：当前只按整块 `modules.<name>` 比较，
    子键级语义不清）、M2-2（merge 失败仅 warning，可能静默回退到运行时联网取数据）、M2-3

@@ -102,16 +102,30 @@ run, and refuses any argument it cannot classify instead of passing it on:
   dependency decisions); `--no-deps` is accepted and re-added exactly once.
 - **No `--`.** The forced options are appended after the last argument, and after
   `--` they would become positional arguments.
-- **Config values are one line.** `-c`/`--config` values must be non-empty, must
-  contain no newline and no control characters, and must not touch `deps.*`
-  (`deps.behavior=disable` is the only accepted and the wrapper adds it).
-- Exit 1, not 2, when `HOME` is unset or empty, the image config or the merger is
-  missing, or the merge fails: those are fail-closed refusals, not usage errors.
+- **Config values must look like config values.** `-c`/`--config` values must be
+  non-empty, must not start with `-` (argparse would read `--config=--in` as
+  `--install-all-deps`), must have no leading or trailing whitespace (bbot strips
+  it, so the wrapper cannot tell which key you set), must contain no newline and no
+  control characters, and must not touch `deps` or `deps.*`.
+- **The image owns `modules.gowitness`, `modules.medusa`, `modules.legba` and the
+  top-level `deps` section.** The wrapper re-applies them on every run and appends
+  `--no-deps --config deps.behavior=disable` after your last argument. Put your own
+  settings on other modules or other top-level keys.
+- **The wrapper's inputs are read-only:** `/opt/bbot-config` (the module config,
+  the merger and the generated option table) is root-owned and only readable, so do
+  not try to edit or replace them from a scan.
+- **Exit codes:** 2 means the wrapper refused an argument (usage error, nothing
+  ran); 1 means a fail-closed refusal — `HOME` unset or empty, image config or
+  merger missing, merge failed — also nothing ran.
+- **Use `bbot` on PATH.** Starting `/opt/bbot/bin/bbot` or
+  `/opt/bbot/bin/python -m bbot` directly bypasses the wrapper, the merged config
+  and the dependency control; that path is unsupported and out of scope.
 
 Correct: `bbot -t example.com -m sslcert,robots -n host-deep -c spider_distance=1`
 Wrong: `bbot --dry -t example.com` (abbreviation), `bbot -vc spider_distance=1`
-(combined), `bbot -c deps.behavior=install` (deps.*), `bbot -t example.com -- -m x`
-(`--`).
+(combined), `bbot -c deps.behavior=install` (deps.*),
+`bbot -c --in` (value starts with `-`), `bbot -t example.com -- -m x` (`--`),
+`/opt/bbot/bin/bbot -t example.com` (bypasses the wrapper).
 
 One scan per intent, named after it (`passive-subdoms`, `takeover`, `params`).
 
