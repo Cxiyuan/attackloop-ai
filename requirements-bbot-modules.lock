@@ -1,18 +1,22 @@
 # BBOT 3.1.0 module pip lock for the ARTEX image.
 #
-# Generated on 2026-12-27 from the module dependency metadata of bbot 3.1.0: the
-# AST-extracted deps_pip lists of every scan/output module, which is the same data
-# `bbot --install-all-deps` reads. Resolved with uv (0.13.1):
+# Generated on 2026-12-27 (updated 2026-12-28: urllib3 2.8.0 -> 2.8.1 for
+# CVE-2026-141412/141413/141414/141415) from the module dependency metadata of
+# bbot 3.1.0: the AST-extracted deps_pip lists of every scan/output module, which
+# is the same data `bbot --install-all-deps` reads. Resolved with uv (0.13.1):
 #   uv pip compile --generate-hashes --python-version 3.12 \
 #     --python-platform x86_64-manylinux_2_28 --constraints constraints.txt \
 #     requirements-modules.in
 #   uv pip compile --generate-hashes --python-version 3.12 \
 #     --python-platform aarch64-manylinux_2_28 --constraints constraints.txt \
 #     requirements-modules.in
-# Both resolutions produced the same 69 package versions and the same hash sets,
-# so this file covers CPython 3.12 on linux/amd64 and linux/arm64. Every artifact
-# of each resolved version is hashed (all wheels and the sdist), with the sha256
-# digests uv read from PyPI; pip picks the compatible wheel on the target.
+# The two uv resolutions produced the same 69 module-closure packages and the
+# same 2096 hash digests, so this file covers CPython 3.12 on linux/amd64 and
+# linux/arm64. setuptools 84.2.1 is then appended as the locked build backend for
+# pluginbase, bringing the file to 70 requirement entries and 2098 sha256
+# digests. Every artifact of each resolved version is hashed (all wheels and the
+# sdist), with the sha256 digests uv read from PyPI; pip picks the compatible
+# wheel on the target.
 #
 # Constraints: the pins of requirements-bbot.lock (the image's bbot base lock)
 # plus bbot 3.1.0's own Requires-Dist bounds, so the module closure cannot move a
@@ -27,16 +31,16 @@
 #   (nats); neo4j (neo4j); aio_pika~=9.5.0 (rabbitmq); markdown~=3.4.3
 #   (web_report); numpy (webbrute_shortnames); wafw00f~=2.3.1 (wafw00f).
 #
-# Installed in the bbot venv with pip --require-hashes after the base and
-# meteorjson locks:
-#   /opt/bbot/bin/pip install --no-cache-dir --require-hashes \
-#       -r requirements-bbot-modules.lock
+# Installed in the bbot venv by scripts/release/install-bbot-modules.sh after the
+# base and meteorjson locks: the setuptools block is installed first with
+# --no-deps, then this file with --require-hashes --no-build-isolation.
 #
-# Scope: this is the Python half of `bbot --install-all-deps`. That command also
-# installs apt/common/ansible deps (chromium, java, masscan, the gowitness binary,
-# retirejs' Node and retire, fingerprintx, legba, medusa, jadx, nuclei, trufflehog,
-# trajan) from outside any lock. Those downloads are no longer performed during
-# the image build; see the release-deps report for the resulting functional gap.
+# Scope: this is the Python half of `bbot --install-all-deps`. The non-pip tools
+# the bbot-recon skill uses are now provisioned separately by the main Dockerfile:
+# gowitness/fingerprintx/legba from pinned release assets, medusa/masscan from the
+# pinned apt snapshot, retire 5.3.0 from deploy/retire, and the existing nuclei
+# binary. The tools the skill does not use (trufflehog, jadx, trajan, java) are
+# not installed.
 
 aio-pika==9.5.8 \
     --hash=sha256:7c36874115f522bbe7486c46d8dd711a4dbedd67c4e8a8c47efe593d01862c62 \
@@ -2129,9 +2133,9 @@ typing-inspection==0.4.5 \
     # via
     #   -c constraints.txt
     #   pydantic
-urllib3==2.8.0 \
-    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3 \
-    --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
+urllib3==2.8.1 \
+    --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435 \
+    --hash=sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95
     # via
     #   -c constraints.txt
     #   requests
