@@ -14,6 +14,7 @@
 | --- | --- | --- | --- |
 | Go 模块完整性 | CI `go` job | `go mod verify`、`go mod tidy -diff` | 已接入，待绿通 |
 | npm 锁定安装 | CI `web` / `verify` job | `npm ci --ignore-scripts`；`npm ci` | 已接入，待绿通 |
+| npm 依赖漏洞门禁 | CI `web` job | `npm audit --audit-level=high`（只读查询 advisory 库） | 已接入，待绿通（当前 0 漏洞；moderate 的 dev-only 条目留给人工分诊） |
 | Python `--require-hashes` | release `images` job（构建全部含 pip 的镜像；无哈希即构建失败） | `requirements-runtime.lock`、`requirements-bbot*.lock`、`Dockerfile.jepa` + `jepa_service/requirements.lock` | 部分接入：bbot module extras 仍动态解析，见第 7 节 |
 | 容器基础镜像 digest | CI `go` job | `go test ./sandbox -run TestDockerfile...` | 已接入，待绿通 |
 | 依赖/工具版本 pin | CI `go` job | Dockerfile pin tests（ffuf、adb、Frida、Playwright、TARGETARCH） | 已接入，待绿通 |

@@ -158,6 +158,17 @@ jobs:
         # --ignore-scripts: no lifecycle script runs during the build.
         run: npm ci --ignore-scripts
 
+      - name: Audit
+        # Advisory gate. The registry advisory database is queried read-only; no
+        # package is installed or upgraded by this step.
+        # --audit-level=high: a high or critical advisory in a runtime or dev
+        # dependency fails the job. Moderate entries do not fail it: the remaining
+        # ones sit in dev-only tooling chains (shadcn -> @babel/*, shadcn ->
+        # @dotenvx/dotenvx -> conf) where a fix is a lock refresh nobody can do
+        # safely without auditing the parent bump, so triage belongs to a human
+        # rather than to a red build. Raise to `low` when that backlog is empty.
+        run: npm audit --audit-level=high
+
       - name: Type check
         run: npx --no-install tsc --noEmit
 
