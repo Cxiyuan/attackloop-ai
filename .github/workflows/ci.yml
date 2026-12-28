@@ -2,8 +2,13 @@
 # pulled in: every action is pinned to a 40-character commit SHA, the token is
 # read-only, and nothing is published or uploaded.
 #
-# This job is the authoritative build and test result. A local `go build` or
-# `docker build` is not evidence; a green run here is.
+# This workflow is the authoritative result for Go, web and the static checks
+# (gofmt/vet/test, typecheck/lint/unit/build, shellcheck, race, secret scan,
+# release-script regressions). It
+# builds no container image: images are built, compared and scanned only by
+# .github/workflows/release.yml (a push to release-gates is its dry run), so image
+# evidence comes from there. A local `go build` or `docker build` is evidence for
+# neither.
 name: ci
 
 on:
@@ -68,6 +73,30 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: go mod verify
+        # The module graph is part of the build input: go.sum must verify and
+        # `go mod tidy -diff` must be empty. GOFLAGS=-mod=readonly is set at the
+        # workflow level, so a missing requirement fails instead of being
+        # downloaded and written.
+        run: |
+          go mod verify
+          go mod tidy -diff
+
+      - name: Dockerfile and dependency pin tests
+        # Base images by digest, ffuf/Android platform-tools/Frida checksums,
+        # Playwright package pins, TARGETARCH fail-closed checks and the
+        # build-stage COPY surface. No Docker daemon is needed: the tests read
+        # the Dockerfiles and module imports.
+        run: |
+          go test -count=1 ./sandbox -run 'TestDockerfileBaseImagesArePinnedByDigest|TestWorkerDockerfilePinsFfufMatchingMainDockerfile|TestWorkerImageShipsSkillsAtPanelPath|TestAndroidPlatformToolsPinnedInWorkerAndReaImages|TestFridaPinnedInWorkerAndReaImages|TestSandboxImagesFailClosedOnArchitectureMismatch|TestSandboxDockerfilesCopyEveryModulePackageTheyBuild'
+          go test -count=1 ./server -run 'TestPlaywrightPackageLockMatchesDockerfilePins|TestPlaywrightLockPinsBundledPrerelease|TestPlaywrightBrowserLockEnvPinsChromeForTesting|TestSkillPlaywrightInstallsMatchDockerfilePins'
+
+      - name: egress-guard entrypoint regression
+        # EGRESS_MODE unset must abort and an empty scope must not fall back to
+        # monitor. Runs against shimmed iptables/ipset/dnsmasq, never the host
+        # firewall.
+        run: bash egress-guard/test_entrypoint_shim.sh
+
       - name: Test secret
         # Generated for this run only. ::add-mask:: keeps it out of the log; a value in
         # the workflow file would be a hardcoded credential even for a test key.
@@ -120,13 +149,25 @@ jobs:
         # actions/setup-node v4.1.0
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
         with:
-          node-version: "22"
+          # Pinned patch release: setup-node verifies the nodejs.org SHASUMS256.
+          node-version: "22.24.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Install
         # --ignore-scripts: no lifecycle script runs during the build.
         run: npm ci --ignore-scripts
+
+      - name: Audit
+        # Advisory gate. The registry advisory database is queried read-only; no
+        # package is installed or upgraded by this step.
+        # --audit-level=high: a high or critical advisory in a runtime or dev
+        # dependency fails the job. Moderate entries do not fail it: the remaining
+        # ones sit in dev-only tooling chains (shadcn -> @babel/*, shadcn ->
+        # @dotenvx/dotenvx -> conf) where a fix is a lock refresh nobody can do
+        # safely without auditing the parent bump, so triage belongs to a human
+        # rather than to a red build. Raise to `low` when that backlog is empty.
+        run: npm audit --audit-level=high
 
       - name: Type check
         run: npx --no-install tsc --noEmit
@@ -141,3 +182,225 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  verify:
+    name: verify.sh --full (shell, race, web static build)
+    runs-on: ubuntu-24.04
+    # This job is intentionally the heavy full-local-check mirror. Image builds
+    # stay out of PR CI; the release workflow exercises them.
+    timeout-minutes: 75
+    env:
+      # No PostgreSQL service here: the go job above runs the DB suites against
+      # a real server. An empty DSN makes the database tests skip cleanly.
+      ARTEX_PG_DSN: ""
+      # verify.sh runs a plain `npm ci`; do not install git hooks in CI.
+      HUSKY: "0"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # actions/setup-go v5.1.0
+        uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        # actions/setup-node v4.1.0
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          # Pinned patch release: setup-node verifies the nodejs.org SHASUMS256.
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test secret
+        # Same per-run key as the go job; never a literal in the workflow.
+        run: |
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          echo "ARTEX_SECRET_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Install pinned shellcheck
+        # Fixed release and SHA-256; see the header of the script for source
+        # and audit notes. No apt/npx download.
+        run: bash scripts/release/install-shellcheck.sh
+
+      - name: shellcheck the release scripts
+        # verify.sh only lists its historical set of scripts; keep the new
+        # release tooling under the same gate.
+        run: shellcheck -S warning scripts/release/*.sh
+
+      - name: verify.sh --full
+        # gofmt, go mod tidy -diff/verify, build, vet, tests, race tests,
+        # biome ci, tsc, every web test:* suite, static build, shellcheck,
+        # python/shell regression scripts. Requires the pinned shellcheck above.
+        run: bash scripts/verify.sh --full
+
+  secrets:
+    name: secret scan (gitleaks, tree and history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        # Full history for the git scan; actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install pinned gitleaks
+        # Fixed release and SHA-256; see the script header.
+        run: bash scripts/release/install-gitleaks.sh
+
+      - name: Scan working tree and history
+        # The allowlist in scripts/release/gitleaks.toml covers only reviewed
+        # synthetic test fixtures and three reviewed false positives. A new
+        # finding fails the job.
+        run: bash scripts/release/scan-secrets.sh
+
+  release-scripts:
+    name: release scripts (bbot config merger regressions, pyyaml 6.0.3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Nothing here writes bytecode into the tree or reads a user site dir.
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        # actions/setup-python v7.1.0 (commit 6d4fd22b20465ccc0f7354476588e8df7c9ca0e0,
+        # 2026-10-22, github.com/actions/setup-python). Same interpreter version
+        # the image runs; no tool cache download beyond the official release.
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: The test lock matches the bbot lock and holds only PyYAML
+        # Anti-drift, two ways. The PyYAML block here must be the one the bbot venv
+        # installs (requirements-bbot.lock is what /opt/bbot/bin/python, the
+        # interpreter that runs the merger, is pinned to), and the file must not
+        # grow a second package: it is a mechanical copy, so a stale copy or a
+        # hand-added dependency fails the job instead of testing something the
+        # image never runs.
+        run: |
+          python - <<'PY'
+          import sys
+
+
+          def pyyaml_block(path):
+              lines = open(path, encoding="utf-8").read().splitlines()
+              for i, line in enumerate(lines):
+                  if not line.startswith("pyyaml=="):
+                      continue
+                  version = line.split("==", 1)[1].rstrip(" \\").strip()
+                  hashes = []
+                  for follow in lines[i + 1:]:
+                      stripped = follow.strip().rstrip("\\").strip()
+                      if stripped.startswith("--hash="):
+                          hashes.append(stripped.split("=", 1)[1])
+                      else:
+                          break  # blank line or the next package's pin
+                  return version, sorted(hashes)
+              raise SystemExit(f"{path}: no pyyaml pin with hashes")
+
+
+          def package_names(path):
+              names = []
+              for line in open(path, encoding="utf-8").read().splitlines():
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  head = line.split(" ", 1)[0]
+                  if "==" in head:
+                      names.append(head.split("==", 1)[0].lower())
+              return names
+
+
+          test_names = package_names("scripts/release/requirements-test.txt")
+          if test_names != ["pyyaml"]:
+              raise SystemExit(
+                  "scripts/release/requirements-test.txt must pin only pyyaml, got "
+                  f"{test_names}"
+              )
+
+          bbot = pyyaml_block("requirements-bbot.lock")
+          test = pyyaml_block("scripts/release/requirements-test.txt")
+          if bbot != test:
+              raise SystemExit(
+                  "scripts/release/requirements-test.txt drifted from "
+                  f"requirements-bbot.lock: {test[0]} with {len(test[1])} hashes != "
+                  f"{bbot[0]} with {len(bbot[1])} hashes"
+              )
+          print("pyyaml", test[0], "with", len(test[1]), "hashes, in sync with the bbot lock")
+          PY
+
+      - name: Install the locked PyYAML
+        # The PyYAML the merger runs under, copied block-for-block from
+        # requirements-bbot.lock (6.0.3, not the panel runtime lock's 6.0.2: the
+        # image has two interpreters and this job tests the bbot one).
+        # --only-binary=:all: keeps the install to a wheel whose hash is in the
+        # lock -- the cp312 manylinux x86_64 wheel, confirmed present in PyPI's
+        # 6.0.3 file list -- and --require-hashes refuses anything else. No apt
+        # package, no unbounded pip resolution.
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --disable-pip-version-check \
+            --only-binary=:all: --require-hashes \
+            -r scripts/release/requirements-test.txt
+          python -c 'import yaml, sys; print("pyyaml", yaml.__version__, "python", sys.version.split()[0])'
+
+      - name: Regression test the bbot config merger
+        # Exercises the upgrade path the image relies on: marker, image-owned
+        # modules only, backup of the original file, byte-for-byte idempotency,
+        # deep-merged operator sub-keys and replacement of an unparseable config.
+        # No Docker build; the script only rewrites temp files.
+        run: python scripts/release/test-merge-bbot-config.py
+
+      - name: Regression test the DNS-disabled dry-run checker
+        # The checker fails the image build before bbot runs, so the checker
+        # itself needs a test that does not need the image. It builds a synthetic
+        # bbot package (defaults.yml plus module watched_events, including a
+        # subpackage and a suite) and asserts both verdicts: the repository's
+        # dry-run config is accepted, and dropping `speculate: false` fails and
+        # names speculate.
+        run: python scripts/release/test-check-bbot-dns-disabled-modules.py
+
+      - name: Regression test the bbot CLI option table
+        # The wrapper refuses any argument the build-time option table does not
+        # contain, so the table itself is generated and asserted here: exact names
+        # for bbot 3.1.0, required options present, and a missing or empty table
+        # fail-closed.
+        run: python scripts/release/test-bbot-cli-options.py
+
+      - name: Regression test the bounded image retries
+        # The web stage wraps npm ci / build:static in timeout+retry, and every
+        # other image bounds its apt/pip/npm/curl steps. This extracts those RUN
+        # bodies from the Dockerfiles and runs them against a fake npm and a
+        # timeout shim, so a future edit cannot quietly drop the bounds or skip a
+        # failing step.
+        run: python scripts/release/test-dockerfile-retries.py
+
+      - name: Regression test the bbot cache preserve helper
+        # The image keeps exactly the two installer markers bbot needs to skip
+        # install_core_deps() in the --network=none dry run and in later scans.
+        # POSIX sh; builds throwaway cache layouts and asserts what survives.
+        run: sh scripts/release/test-bbot-cache-preserve.sh
+
+      - name: Regression test the bbot wrapper
+        # The wrapper is /usr/local/bin/bbot in the image: --no-deps always passed
+        # and never duplicated, dependency-installing flags refused with exit 2,
+        # a failed merge fail-closed instead of scanning with the upstream URLs.
+        # POSIX sh, with the locked PyYAML for the merger it drives.
+        env:
+          PYTHON: python
+        run: sh scripts/release/test-bbot-wrapper.sh

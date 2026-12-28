@@ -8,7 +8,8 @@
 
 已落实：
 
-- 已移除上游 GitHub 仓库元数据、远程与历史；当前仓库没有 remote，代码基线为自有提交。
+- 已移除上游 GitHub 仓库元数据、远程与历史；代码基线为自有提交，当前 remote 只有操作者
+  自有仓库 `Cxiyuan/attackloop-ai`，不指向上游。
 - 更新检查默认关闭，且必须显式设置 `ARTEX_UPDATE_CHECK_URL`；不再访问硬编码的 GitHub API。
 - OpenTelemetry 默认关闭（只有配置 OTLP endpoint 才导出）；GenAI 内容采集默认 `NO_CONTENT`。
 - Next.js 构建设置 `NEXT_TELEMETRY_DISABLED=1`（Dockerfile 与本地 build/install/update 脚本）。
@@ -16,20 +17,58 @@
 - `egress-guard` 必须显式设置 `EGRESS_MODE`；未设置即启动失败，空 scope 不再回退 `monitor`。
 - `install.sh` 不再执行 `curl | sh`；Docker 只能从发行版仓库安装或由操作者手动安装。
 - runner token 为空时拒绝启动；面板默认绑定 `127.0.0.1`；容器基础镜像按 digest 固定。
+- 运行期 Python 依赖（`requirements-runtime.lock`、`requirements-bbot*.lock`、
+  `requirements-bbot-modules.lock`）与 `Dockerfile.jepa` 的 `jepa_service/requirements.lock`
+  均以 `--require-hashes` 安装；bbot 的 sdist 用锁内 setuptools/wheel +
+  `--no-build-isolation` 构建，不再有未哈希下载，构建步骤也不再调用
+  `bbot -y --install-all-deps`。
+- 运行期 Python 版本已升级到不含已知 CVE 的组合：`requests` 2.34.2、`urllib3` 2.8.1、
+  `jinja2` 3.1.6、`lxml` 6.2.1（以 `requirements-runtime.lock` 为准）。
+- 镜像内的 Playwright 组件（`@playwright/cli`、`@playwright/mcp`、`playwright`）由
+  `deploy/playwright/package.json` + `package-lock.json` 经 `npm ci --ignore-scripts` 安装，
+  并在构建期逐包断言版本。浏览器归档由 `deploy/playwright/browser-lock.env` 固定
+  （6 个归档的 URL + 字节数 + SHA-256），经 loopback 本地服务安装，构建期不访问 CDN。
+- 五个 Dockerfile 的 apt 源固定到 `snapshot.debian.org/20261227T000000Z`；仓库内无 yum/dnf。
+- 发布流水线已重建为 `.github/workflows/release.yml`（SBOM、SHA256SUMS、文件级 provenance、
+  二进制与镜像双构建比对、dry-run 门禁）与 `.github/workflows/ci.yml`（`go` / `web` /
+  `verify` / `secrets`，全部 action 按 commit SHA 固定，`permissions: contents: read`）。
+  实现已入库，**尚未跑出绿色结果**，因此门禁勾选状态见 [docs/RELEASE_GATES.md](docs/RELEASE_GATES.md)。
+  凡是"实现已入库"的条目在 dry-run 全绿与 follow-up 合并前都不算已关闭。
+- `traffic_capture` 与 `agent_traffic_binding` **默认关闭**：缺失、非法或不可读的值一律按
+  `false` 处理（`boolSettingOrFailClosed`），必须由操作员在系统设置显式开启。开启前的产品
+  行为是“不录制、不自动绑定”，符合第 4 节“本地流量录制必须明确告知并由操作员开启”。
 - 红队利用能力（WAF 绕过 / GetShell）由单一设置 `redteam_exploitation_enabled`
   控制，**默认关闭**，没有环境变量后门；读取失败一律 fail-closed 为 `false`。
   关闭时相关工具与提示词完全不存在，运行中关闭立即撤销（见第 0.1 节）。
 
 尚未关闭的发布阻断项（截至本提交）：
 
-- `Dockerfile` 运行期的 pip 包（`requests`、`beautifulsoup4` 等）只固定版本，没有 `--require-hashes` 锁文件。
-- 全局 npm 安装的 Playwright 组件只固定版本，缺少完整性哈希或锁文件。
-- apt 软件包未按版本固定，只依赖发行版仓库的快照。
-- `traffic_capture` 默认仍为 `true`。需要改为显式开启，或在首次运行加入明确的操作员确认；这会改变产品行为和测试预期，需单独变更并跑全量测试。
-- 发布流水线（SBOM、SHA256、provenance/签名、可复现构建、上游差异审查）尚未重建。
-- CI 自动门禁目前只覆盖 `gofmt` / `go vet` / `go test -p 1` / `tsc --noEmit` /
-  前端 lint 与构建（`.github/workflows/ci.yml`，action 按 commit SHA 固定、
-  `permissions: contents: read`）。SBOM、签名、可复现构建与上游差异审查仍未接入。
+- 新发布流水线与新增 CI 门禁尚未在 GitHub Actions 上跑出绿色结果。首次 `release-gates`
+  push 的 dry-run 是唯一证据来源；在它全绿并被审阅之前不得 tag、不得创建 GitHub Release、
+  不得推送镜像（`docs/RELEASE_GATES.md` 的自动项保持未勾选）。
+- 第三方组件声明未签署：镜像内含 GPL/AGPL 组件（gowitness、legba、medusa、masscan、sqlmap、
+  bbot），[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 为草稿，源码获取方式与"聚合/衍生"
+  定性待 owner 与法务书面确认；签字前不得对外声称第三方合规已确认，该文件也尚未随镜像与
+  zip 分发。
+- `portscan` 模块在默认 executor（uid 10001 + `no-new-privileges`）下不可用：masscan 需要
+  root/`CAP_NET_RAW`。masscan 保留在镜像供将来经批准的特权路径使用，不提供提权包装，
+  安全边界不变。
+- 上游差异审查仍是人工门禁（对照上游基线 `ee55769`），未由流水线证明。
+- 镜像发布物仅 `linux/amd64`；多架构发布需另立变更（apt 运行期阶段需要 QEMU）。
+- apt 包版本逐个写死为 `pkg=version`（五个 Dockerfile 共 102 个 token），版本由
+  `snapshot.debian.org/20261227T000000Z` 决定；快照服务变更仍会让双构建比对失败。
+- 镜像双构建尚未证明可复现：首次 dry-run 中 6 个镜像的两份 fingerprint 全部不一致，
+  清理工作在 follow-up 中进行，不得为变绿而收窄比较范围。
+- B1（bbot 断网 dry-run、`dns.disable`）的实现已入库，run 52166926026 中 main build 1 已
+  success（speculate 与 dnsresolve 两条错误均消失）；但 QA 对 ba55ec7 静态复审 FAIL：wrapper
+  未拒绝 `--in`（`--install-all-deps` 的唯一前缀）仍可绕过 `--no-deps`（blocker），另有
+  config 缩写、`BBOT_SHARED_DEPS_DIR` 未固定等 major，修复未完成。
+- M2（executor 侧 wrapper 配置合并）的实现已入库且 `release-scripts` job 已绿（run
+  52154369802/52154373860），但 QA 判定 M2-1 子键语义、M2-2 merge 失败仅 warning、M2-3
+  wrapper 不强制 `--no-deps` 为 major，修复未完成。
+- 镜像双构建：二进制已证明可复现（compare-binaries success），10 个 sidecar 镜像双构建通过，
+  但 main 镜像尚未构建成功（卡在 B1），因此镜像层面的可复现性仍未证明。
+- 发布提交未签名（第 1 节要求已签名或带可验证来源），签名在打 tag 时再做。
 - Go 模块路径仍为 `github.com/Autumn-27/artex`，并 `replace` 到 `github.com/BaaRai/Norma`。这是构建需要的上游依赖，不是仓库远程；升级或替换前必须按第 1 条审计。
 
 ## 0.1 红队利用能力（WAF 绕过 / GetShell）

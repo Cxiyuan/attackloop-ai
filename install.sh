@@ -180,13 +180,13 @@ install_docker_linux(){
   # The compose v2 package name varies across Debian derivatives; take the first that exists.
   local p
   for p in docker-compose-plugin docker-compose-v2 docker-compose; do
-    if apt-cache madison "$p" 2>/dev/null | grep -q .; then
+    if [ -n "$(apt-cache madison "$p" 2>/dev/null)" ]; then
       sudo apt-get install -y "$p" && break
     fi
   done
   # docker.io only suggests buildx on some releases, and the image build needs it.
   for p in docker-buildx-plugin docker-buildx; do
-    if apt-cache madison "$p" 2>/dev/null | grep -q .; then
+    if [ -n "$(apt-cache madison "$p" 2>/dev/null)" ]; then
       sudo apt-get install -y "$p" && break
     fi
   done
@@ -294,7 +294,8 @@ resolve_docker_sock(){
   if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then
     die "the Docker API socket $sock is not readable and writable by $(id -un); add that user to the engine's group or run a rootless engine"
   fi
-  if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
+  world_writable="$(find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null || true)"
+  if [ -n "$world_writable" ]; then
     die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
   fi
   DOCKER_SOCK_RESOLVED="$mount"
@@ -453,7 +454,7 @@ JSON
   if command -v npm >/dev/null 2>&1; then
     info "building frontend static assets..."
     ( cd web && npm ci --ignore-scripts && NEXT_TELEMETRY_DISABLED=1 npm run build:static )
-    rm -rf server/webui/dist && mkdir -p server/webui && cp -r web/out server/webui/dist
+    rm -rf server/webui/dist && mkdir -p server/webui && cp -R web/out server/webui/dist
     info "compiling embedded single binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "${LDFLAGS}" -o artex ./cmd/artex
   else

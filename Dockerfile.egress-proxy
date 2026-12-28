@@ -24,8 +24,32 @@ RUN set -eu; \
     go version -m /out/artex-egress-proxy | grep -q "GOARCH=${TARGETARCH}"
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin exec
+# Fixed locale/timezone and a non-interactive apt frontend, so no build-host
+# locale or prompt output enters the image.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
+# Fixed snapshot.debian.org timestamp (2026-12-27T00:00:00Z) for every apt call; see
+# the tools stage of the main Dockerfile for the rationale. Direct packages are
+# pinned to that snapshot's versions; check-valid-until=no is required for the
+# archived Release files.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin exec; \
+    chage -d 1 exec; \
+    rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-; \
+    rm -f /var/cache/ldconfig/aux-cache
 COPY --from=build /out/artex-egress-proxy /usr/local/bin/artex-egress-proxy
 # The runtime stage is built for the target platform, so its dpkg
 # architecture is the architecture the entrypoint binary must match. Check

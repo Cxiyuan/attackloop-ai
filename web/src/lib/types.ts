@@ -1107,6 +1107,8 @@ export interface TrafficHost {
 
 // ---- App settings (runtime toggles) ----
 export interface Settings {
+  // Off by default: recording every agent's HTTP traffic keeps request and response
+  // bodies on disk, so the operator turns it on explicitly.
   traffic_capture: boolean;
   /**
    * Red-team exploitation (WAF bypass + GetShell). Off by default. When on, a
@@ -1120,7 +1122,7 @@ export interface Settings {
   // PUT response only, when traffic_capture was sent: whether the browser MCP row took the change
   // ("skipped": there is no browser row). The flag is saved either way.
   browser_sync?: "ok" | "failed" | "skipped";
-  agent_traffic_binding: boolean; // agents auto-bind traffic evidence, on by default; does not affect manual binding
+  agent_traffic_binding: boolean; // off by default; agents auto-bind traffic evidence when on; does not affect manual binding
   llm_record: boolean; // LLM recording switch (off by default); when off no LLM calls are recorded
   // Web search. brave_key_set / tavily_key_set / keenable_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.

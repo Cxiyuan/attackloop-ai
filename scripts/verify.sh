@@ -186,7 +186,17 @@ if want_web; then
       fi
     fi
     if [ "$FULL" -eq 1 ]; then
-      web_step npx biome ci .
+      # --diagnostic-level=error: `biome ci` promotes every warning to a failure,
+      # but web/biome.json itself sets these rules to warn (nursery/useSortedClasses
+      # is "on", style/noNestedTernary and suspicious/noExplicitAny are "warn"), and
+      # the `web` job's `npm run lint` (biome lint, same config) is green on the same
+      # tree. Failing `--full` on diagnostics the project configured as warnings would
+      # make the two jobs contradict each other, so only error-level diagnostics are
+      # reported and fatal here: formatter, assist and every rule set to "error" still
+      # fail the step. biome 2.5.1 accepts --error-on-warnings but not its negation, so
+      # raising the reporting level is the supported way to do this; warnings stay
+      # visible in the `web` job's `biome lint` run.
+      web_step npx biome ci . --diagnostic-level=error
     fi
     web_step npx tsc --noEmit
     run_step "read web/package.json test scripts" list_web_suites

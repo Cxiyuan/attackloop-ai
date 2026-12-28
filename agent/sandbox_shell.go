@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -297,11 +298,70 @@ func bytesToTmuxHex(data []byte) []string {
 }
 
 // buildEncodedBashLaunch returns a bash -c launcher string that decodes a
-// base64-encoded command and execs it. Using base64 guarantees the argv passed
-// to tmux new-session contains no ';' or '\;' tokens for tmux to strip.
-func buildEncodedBashLaunch(command string) string {
+// base64-encoded command before running it, so the string handed to tmux
+// new-session contains no ';' or '\;' tokens for tmux to strip.
+//
+// The launcher also records the command's exit status in exitFile before it
+// exits. tmux does not always publish pane_dead_status for a pane that exits
+// immediately (observed on CI: dead, empty status, no signal, for seconds), and a
+// file the launcher writes itself is the one source that is always there. The
+// write is atomic (tmp + rename) and the umask keeps it 0600.
+func buildEncodedBashLaunch(command, exitFile string) string {
 	b64 := base64.StdEncoding.EncodeToString([]byte(command))
-	return fmt.Sprintf(`cmd=$(printf %%s %s | base64 -d) && exec bash -c "$cmd"`, b64)
+	quoted := shellQuote(exitFile)
+	return fmt.Sprintf(
+		`cmd=$(printf %%s %s | base64 -d); bash -c "$cmd"; __code=$?; umask 077; printf '%%s\n' "$__code" > %s.tmp && mv %s.tmp %s; exit "$__code"`,
+		b64, quoted, quoted, quoted)
+}
+
+// shellQuote wraps s in single quotes for a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// sandboxExitFilePath is where a session's launcher records its exit status. It
+// sits next to the tmux socket, which the caller already created and can write.
+func sandboxExitFilePath(sock, sid string) string {
+	dir := filepath.Dir(sock)
+	return filepath.Join(dir, "artex-shell-"+sid+".exit")
+}
+
+// sandboxShellExitFileExec runs a command inside the worker. The status file lives
+// in the worker's filesystem (the sandbox socket and the scan HOME do), so it can
+// only be read or removed from there: the agent process runs outside that
+// filesystem, where os.ReadFile would see a different /tmp. A variable so tests can
+// assert the exact command and script the answer.
+var sandboxShellExitFileExec = func(ctx context.Context, argv []string, tc *actool.ToolContext) (sandbox.ExecResponse, error) {
+	return sandboxShellExec(ctx, argv, tc, 5000)
+}
+
+// sandboxShellExitCode reads the launcher-written exit status from inside the
+// worker. ok is false when the file is absent, unreadable or does not hold exactly
+// one integer: a pane killed by a signal never reaches the launcher's printf, and a
+// truncated write must not be reported as a code.
+func sandboxShellExitCode(ctx context.Context, sock, sid string, tc *actool.ToolContext) (int, bool) {
+	path := sandboxExitFilePath(sock, sid)
+	resp, err := sandboxShellExitFileExec(ctx, []string{"cat", "--", path}, tc)
+	if err != nil || sandboxRefusal(resp) != nil || resp.ExitCode != 0 {
+		return 0, false
+	}
+	out := strings.TrimSpace(resp.Stdout)
+	if out == "" || strings.ContainsAny(out, "\n\r\t ") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(out)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// removeSandboxExitFile drops the status file and its .tmp sibling inside the
+// worker. Best effort: closing a session must not fail because the file is already
+// gone, and the path is derived from the socket and session id, never from input.
+func removeSandboxExitFile(ctx context.Context, sock, sid string, tc *actool.ToolContext) {
+	path := sandboxExitFilePath(sock, sid)
+	_, _ = sandboxShellExitFileExec(ctx, []string{"rm", "-f", "--", path, path + ".tmp"}, tc)
 }
 
 type sandboxTmuxSession struct {
@@ -360,6 +420,75 @@ func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolCo
 	return out, nil
 }
 
+// sandboxPaneDeadStatus reads one "#{pane_dead}\t#{pane_dead_status}" line for a
+// pane. It is a variable so a test can drive tmux's delayed-status window
+// deterministically instead of racing a real tmux server.
+var sandboxPaneDeadStatus = func(ctx context.Context, sock, sid string, tc *actool.ToolContext) (string, error) {
+	stResp, err := sandboxShellExec(ctx, []string{
+		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid),
+		"#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}",
+	}, tc, 5000)
+	if err != nil {
+		return "", err
+	}
+	if refusal := sandboxRefusal(stResp); refusal != nil {
+		return "", refusal
+	}
+	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
+		return "", fmt.Errorf("session not found: %s", sid)
+	}
+	return stResp.Stdout, nil
+}
+
+// parsePaneDeadStatus splits one probe line into "dead", the exit code (nil while
+// tmux has not filled pane_dead_status yet) and the killing signal ("" or "0"
+// when the child exited normally).
+func parsePaneDeadStatus(raw string) (bool, *int, string) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "\t", 3)
+	dead := len(parts) > 0 && parts[0] == "1"
+	if !dead {
+		return false, nil, ""
+	}
+	var code *int
+	if len(parts) > 1 && parts[1] != "" {
+		if n, err := strconv.Atoi(parts[1]); err == nil {
+			code = &n
+		}
+	}
+	signal := ""
+	if len(parts) > 2 {
+		signal = parts[2]
+	}
+	return true, code, signal
+}
+
+// sandboxKilledBySignal reports whether the probe says the pane died from a
+// signal. Such a pane never publishes pane_dead_status, so waiting for one would
+// spend the whole budget for nothing.
+func sandboxKilledBySignal(signal string) bool {
+	return signal != "" && signal != "0"
+}
+
+// sandboxPaneState reports whether a pane is dead and, when it is, its exit code.
+// A dead pane with an empty pane_dead_status is resolved from the launcher-written
+// exit file first: that file is written before the launcher exits, so it is there
+// whenever the pane is dead from a normal exit. A pane killed by a signal never
+// writes it and is reported dead with a nil code, as before.
+func sandboxPaneState(ctx context.Context, sock, sid string, tc *actool.ToolContext) (bool, *int, error) {
+	raw, err := sandboxPaneDeadStatus(ctx, sock, sid, tc)
+	if err != nil {
+		return false, nil, err
+	}
+	dead, code, _ := parsePaneDeadStatus(raw)
+	if !dead || code != nil {
+		return dead, code, nil
+	}
+	if n, ok := sandboxShellExitCode(ctx, sock, sid, tc); ok {
+		return true, &n, nil
+	}
+	return true, nil, nil
+}
+
 func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.ToolContext, screen bool, maxLines, maxBytes int) (output string, running bool, exitCode *int, truncated bool, err error) {
 	exists, err := hasSandboxTmuxSession(ctx, sock, sid, tc)
 	if err != nil {
@@ -368,26 +497,11 @@ func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.To
 	if !exists {
 		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
 	}
-	stResp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
-	}, tc, 5000)
+	dead, exitCode, err := sandboxPaneState(ctx, sock, sid, tc)
 	if err != nil {
 		return "", false, nil, false, err
 	}
-	if refusal := sandboxRefusal(stResp); refusal != nil {
-		return "", false, nil, false, refusal
-	}
-	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
-		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
-	}
-	parts := strings.SplitN(strings.TrimSpace(stResp.Stdout), "\t", 2)
-	dead := len(parts) > 0 && parts[0] == "1"
 	running = !dead
-	if dead && len(parts) > 1 && parts[1] != "" {
-		if n, parseErr := strconv.Atoi(parts[1]); parseErr == nil {
-			exitCode = &n
-		}
-	}
 
 	argv := []string{"tmux", "-S", sock, "capture-pane", "-p", "-J", "-t", exactPaneTarget(sid)}
 	if !screen {
@@ -529,6 +643,9 @@ func newSandboxShellOpen() actool.CoreTool {
 		// Atomically enable global window remain-on-exit BEFORE spawning the
 		// session so commands that exit immediately stay readable via shell_read,
 		// and pass the command base64-encoded so tmux never strips trailing ';'.
+		// A stale status file from a previous session with this id would be read as
+		// this session's exit code, so drop it first.
+		removeSandboxExitFile(ctx, sock, sid, tc)
 		resp, err := sandboxShellExec(ctx, []string{
 			"tmux", "-S", sock, "-f", "/dev/null",
 			"set-option", "-gw", "remain-on-exit", "on", ";",
@@ -537,7 +654,7 @@ func newSandboxShellOpen() actool.CoreTool {
 			"-x", strconv.Itoa(cols),
 			"-y", strconv.Itoa(rows),
 			"-c", cWorkdir,
-			"--", "bash", "-c", buildEncodedBashLaunch(a.Command),
+			"--", "bash", "-c", buildEncodedBashLaunch(a.Command, sandboxExitFilePath(sock, sid)),
 		}, tc, 10000)
 		if err != nil {
 			return actool.Errorf("failed to open sandbox session: " + err.Error()), nil
@@ -804,6 +921,8 @@ func newSandboxShellClose() actool.CoreTool {
 		if resp.ExitCode != 0 {
 			return actool.Errorf("session not found: " + a.SessionID), nil
 		}
+		// The session is gone; its status file must not outlive it.
+		removeSandboxExitFile(ctx, sock, a.SessionID, tc)
 		return sandboxShellJSON(ctx, map[string]any{"session_id": a.SessionID, "closed": true})
 	})
 }

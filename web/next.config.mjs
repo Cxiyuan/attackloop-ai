@@ -8,6 +8,21 @@ const isMock = process.env.NEXT_PUBLIC_MOCK === "1";
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Next's default build ID is random, which would make two builds of the same
+  // commit emit different manifests and therefore different embedded assets.
+  // The release workflow builds the frontend (and the main image) twice and
+  // requires identical hashes, so derive the ID from the release inputs. The
+  // fallback is stable for local and container builds, which do not receive
+  // ARTEX_BUILD_VERSION in every stage.
+  generateBuildId: async () => {
+    const version = process.env.ARTEX_BUILD_VERSION;
+    const revision = process.env.ARTEX_REVISION;
+    if (version) {
+      const raw = revision ? `artex-${version}-${revision}` : `artex-${version}`;
+      return raw.replace(/[^A-Za-z0-9._-]/g, "-");
+    }
+    return process.env.ARTEX_BUILD_ID || "artex";
+  },
   // Prevent a parent directory's lockfile from affecting root inference and asset path generation.
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   reactCompiler: true,

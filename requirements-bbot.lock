@@ -1,3 +1,17 @@
+# bbot 3.1.0 base lock for the ARTEX image, CPython 3.12 (linux/amd64 and
+# linux/arm64; every artifact of each pinned version is hashed). Updated
+# 2026-12-28: urllib3 2.8.0 -> 2.8.1, which carries the fixes for
+# CVE-2026-141412, CVE-2026-141413, CVE-2026-141414 and CVE-2026-141415
+# (bbot's own constraint is >=2.0.2,<3).
+#
+# setuptools and wheel are not runtime dependencies: they are the build backend
+# for wordninja==2.0.0, the only package in this lock without a wheel.
+# scripts/release/install-bbot-base.sh installs those two entries first with
+# --no-deps, then installs this file with --no-build-isolation, so pip never
+# downloads an unhashed backend. The wordninja sdist build (this lock) and the
+# pluginbase sdist build (the modules lock) were verified with PIP_NO_INDEX=1
+# against these backend pins (see the release report).
+
 annotated-doc==0.0.5 \
     --hash=sha256:117bac03a25ede5df5440e855b32d556049ca169ead221505badf432fed4b101 \
     --hash=sha256:c7e58ce09192557605d8bbd92836d7e1d520ac9580096042c0bfd197efacf1bb
@@ -1768,9 +1782,9 @@ typing-inspection==0.4.5 \
 unidecode==1.4.0 \
     --hash=sha256:c3c7606c27503ad8d501270406e345ddb480a7b5f38827eafe4fa82a137f0021 \
     --hash=sha256:ce35985008338b676573023acc382d62c264f307c8f7963733405add37ea2b23
-urllib3==2.8.0 \
-    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3 \
-    --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
+urllib3==2.8.1 \
+    --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435 \
+    --hash=sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95
 websockets==16.1.1 \
     --hash=sha256:01fbdcbac298efe19360b94bc0039c8f746f0220ba570f327577bfee81059175 \
     --hash=sha256:024193f8551a2b0eafbdd160911012c4e6c228c28430c84433253299a9e42d6a \
@@ -2273,3 +2287,14 @@ zstandard==0.25.0 \
     --hash=sha256:f67e8f1a324a900e75b5e28ffb152bcac9fbed1cc7b43f99cd90f395c4375344 \
     --hash=sha256:fd7a5004eb1980d3cefe26b2685bcb0b17989901a70a1040d1ac86f1d898c551 \
     --hash=sha256:ffef5a74088f1e09947aecf91011136665152e0b4b359c42be3373897fb39b01
+
+# Build backend for wordninja==2.0.0, the only sdist in this lock. Installed
+# first with --no-deps by scripts/release/install-bbot-base.sh; the rest of the
+# lock then installs with --no-build-isolation. wheel is included so a legacy
+# setup.py build has both backend pieces present, fully hash-pinned.
+setuptools==84.2.1 \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+wheel==0.48.0 \
+    --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab \
+    --hash=sha256:94800765601e9171bf5d58d066e640662842bcedcbab982b2c90787a2c987322

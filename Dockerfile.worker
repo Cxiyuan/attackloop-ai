@@ -18,7 +18,7 @@ RUN set -eux; \
     esac; \
     mkdir -p /out /tmp/ffuf/x; \
     asset="ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz"; \
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
       "https://github.com/ffuf/ffuf/releases/download/${FFUF_VERSION}/${asset}" \
       -o "/tmp/ffuf/${asset}"; \
     got="$(sha256sum "/tmp/ffuf/${asset}" | cut -d' ' -f1)"; \
@@ -63,6 +63,10 @@ RUN set -eu; \
     done
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# Fixed locale/timezone, a non-interactive apt frontend and no Python bytecode
+# writes: these would otherwise differ by build host and build day.
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PYTHONDONTWRITEBYTECODE=1
 ARG TARGETARCH
 # Keep these version/checksum values in sync with Dockerfile.mcp-rea; the
 # Dockerfile pin test checks both images carry the same platform-tools release.
@@ -72,26 +76,51 @@ ARG ANDROID_PLATFORM_TOOLS_SHA256=214548146cadb2ca3508143d8a1d4be4c59de5bb837253
 # so the worker Python client and REA MCP Node binding speak the same Frida protocol.
 ARG FRIDA_VERSION=17.23.2
 ARG FRIDA_TOOLS_VERSION=14.11.0
+# Every apt call in this file uses one fixed snapshot.debian.org timestamp
+# (2026-12-27T00:00:00Z) instead of the live mirrors, so a rebuild resolves the same
+# package versions. Direct packages are pinned with pkg=version from that snapshot's
+# Packages indexes; check-valid-until=no is required for archived Release files.
+# The sources.list written here stays in place for the later python3-pip and purge
+# steps.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps tmux; \
-    rm -rf /var/lib/apt/lists/*; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
+      > /etc/apt/sources.list; \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
+      bash=5.2.15-2+b13 ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
+      dnsutils=1:9.18.49-1~deb12u3 git=1:2.39.5-0+deb12u3 \
+      iputils-ping=3:20221126-1+deb12u1 jq=1.6-2.1+deb12u3 netcat-openbsd=1.219-1 \
+      nmap=7.93+dfsg1-1 openssh-client=1:9.2p1-2+deb12u10 perl=5.36.0-7+deb12u4 \
+      python3=3.11.2-1+b1 procps=2:4.0.2-3 tmux=3.3a-3; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
+    chage -d 1 exec; \
+    rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-; \
     mkdir -p /workspace /home/exec /mnt/extra; \
     chown -R 10001:10001 /workspace /home/exec; \
     chown 0:0 /mnt/extra; \
-    chmod 0755 /mnt/extra
+    chmod 0755 /mnt/extra; \
+    rm -f /var/cache/ldconfig/aux-cache
 
 # Pinned Python frida + frida-tools client for Android dynamic instrumentation.
 # Installed from a fully hash-pinned closure with --no-build-isolation so no
 # unverified package or build dependency is fetched; build-only pip/setuptools
 # packages are removed afterwards.
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends python3-pip python3-setuptools python3-wheel; \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
+      python3-pip=23.0.1+dfsg-1 python3-setuptools=66.1.1-1+deb12u2 \
+      python3-wheel=0.38.4-2; \
     printf '%s\n' \
       "frida==${FRIDA_VERSION} --hash=sha256:ea8acf6013d2cba0d6db73d4759fd37998790f92af86d34a3e49965d390960e9 --hash=sha256:c5b6c28f7c8139c88b4139187b5698e22daf2e551435fbad42904a366a36d326 --hash=sha256:d162e70cff5cf753ff7496e2403ba7608273ae7b7b1a34626b6aa1c2bee72444 --hash=sha256:6754641238c0179b3945069fc00dee26ca0e7a8139e5b3eee69c89eb4c7ecedc" \
       "frida-tools==${FRIDA_TOOLS_VERSION} --hash=sha256:b8c772e59502be43b76df9feccadd5d342b5ca325066dd0c2384e63fa88da921" \
@@ -101,19 +130,28 @@ RUN set -eux; \
       "pygments==2.19.1 --hash=sha256:9ea1544ad55cecf4b8242fab6dd35a93bbce657034b0611ee383099054ab6d8c" \
       "websockets==13.1 --hash=sha256:87c6e35319b46b99e168eb98472d6c7d8634ee37750d7693656dc766395df096 --hash=sha256:308e20f22c2c77f3f39caca508e765f8725020b84aa963474e18c59accbf4c02 --hash=sha256:a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f" \
       > /tmp/requirements-frida.txt; \
-    pip3 install --no-cache-dir --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
+    timeout -k 30 1800 pip3 install --no-cache-dir --no-compile --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
     rm -f /tmp/requirements-frida.txt; \
     apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel; \
-    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    rm -rf /root/.cache/pip /tmp/pip-*; \
+    find /usr/lib/python3/dist-packages /usr/local/lib/python3.11/dist-packages -name __pycache__ -type d -prune -exec rm -rf {} +; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
     python3 -c 'import frida, frida_tools, sys; assert frida.__version__ == sys.argv[1], frida.__version__' "${FRIDA_VERSION}"; \
     frida --version; \
-    frida-ps --version
+    frida-ps --version; \
+    rm -f /var/cache/ldconfig/aux-cache
 
 # artex-runner sets PYTHONPYCACHEPREFIX to this directory so Python never reads
 # a __pycache__ shipped inside /workspace. Prebuilding the system modules here
 # keeps imports from recompiling the stdlib and installed packages on every run.
+# unchecked-hash puts a hash of the source in each .pyc instead of the source's
+# mtime and size (timestamp mode is the default), so two builds of the same tree
+# write identical bytes; the runtime stat check is skipped, which is right for an
+# image whose sources never change under its feet.
 RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 \
+      --invalidation-mode unchecked-hash \
       $(python3 -c 'import os, sysconfig; dirs = [sysconfig.get_path("stdlib"), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), "/usr/lib/python3/dist-packages"]; print(" ".join(dict.fromkeys(d for d in dirs if d and os.path.isdir(d))))')
 
 # Pinned platform-tools adb client. Google publishes Linux platform-tools only
@@ -121,7 +159,7 @@ RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 
 RUN set -eux; \
     mkdir -p /usr/local/lib/artex-adb; \
     if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
         "https://dl.google.com/android/repository/platform-tools_r${ANDROID_PLATFORM_TOOLS_VERSION}-linux.zip" \
         -o /tmp/platform-tools.zip; \
       echo "${ANDROID_PLATFORM_TOOLS_SHA256}  /tmp/platform-tools.zip" | sha256sum -c -; \
@@ -182,6 +220,10 @@ RUN chmod -R a+rX /opt/wordlists
 # Panel's default skill dir, so ${SKILL_DIR} paths resolve for Bash run here.
 COPY skills/ /app/skills/
 RUN chmod -R a+rX /app/skills
+# The worker runs the same third-party tools (ffuf, adb, frida, ...) as the main
+# image; ship the same notice next to the skills. COPY mode is 0644 root:root, so
+# the unprivileged executor can read it without a chown.
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 
 USER 10001:10001
 WORKDIR /workspace

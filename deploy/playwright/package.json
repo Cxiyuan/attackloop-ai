@@ -1,0 +1,11 @@
+{
+  "name": "artex-playwright-tools",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Playwright packages baked into the ARTEX runtime image. Installed with `npm ci` from package-lock.json; versions must match the PLAYWRIGHT_* ARGs in the Dockerfile.",
+  "dependencies": {
+    "@playwright/cli": "0.1.25",
+    "@playwright/mcp": "0.0.86",
+    "playwright": "1.65.1"
+  }
+}

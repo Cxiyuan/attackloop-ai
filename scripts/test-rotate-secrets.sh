@@ -32,7 +32,8 @@ if [ "$(cat "$D1/jwt.key")" != "oldjwtkey0123456789abcdef0123456789" ]; then
   echo "FAIL: existing jwt.key was overwritten despite missing DB config" >&2
   exit 1
 fi
-if find "$D1" -maxdepth 1 -name '.*.new.*' | grep -q .; then
+leftover="$(find "$D1" -maxdepth 1 -name '.*.new.*')"
+if [ -n "$leftover" ]; then
   echo "FAIL: staged temp files were left behind in $D1" >&2
   exit 1
 fi

@@ -1,0 +1,166 @@
+# Secret-scanning configuration for scripts/release/scan-secrets.sh.
+#
+# Extends the gitleaks default rules; no rule is disabled. The allowlists below
+# were generated from a reviewed scan of this repository (2026-12-27) and cover
+# only two things:
+#
+#   1. Synthetic credentials that tests and browser helper scripts deliberately
+#      embed to exercise redaction, secret detection and masking. Rule and file
+#      are both pinned, so a different kind of secret in the same file still
+#      fails.
+#   2. Three reviewed exceptions: pinned SHA-256 constants in a Dockerfile and
+#      a pinned upstream commit in a wordlist script are false positives; one
+#      literal test-only ARTEX_SECRET_KEY was removed from
+#      .github/workflows/ci.yml in a later commit and was never a deployed
+#      credential.
+#
+# A new finding that is not listed here fails CI. Extend the list only after
+# reviewing the value, not by allowlisting a directory or a whole rule.
+#
+# Format: gitleaks v8.30.x (`[[allowlists]]`, `targetRules`, `condition`).
+
+[extend]
+useDefault = true
+
+# --- deliberate AWS access-key fixtures in tests -----------------------------
+[[allowlists]]
+description = "aws-access-token fixtures in tests"
+targetRules = ["aws-access-token"]
+paths = [
+  '''^android/dex_test\.go$''',
+  '''^android/staticfacts_test\.go$''',
+  '''^chatbridge/outbound_test\.go$''',
+  '''^traffic/signals_spilled_body_test\.go$''',
+  '''^traffic/signals_test\.go$''',
+]
+
+# --- deliberate GCP API-key fixtures in tests --------------------------------
+[[allowlists]]
+description = "gcp-api-key fixtures in tests"
+targetRules = ["gcp-api-key"]
+paths = [
+  '''^android/staticfacts_test\.go$''',
+  '''^android/surface_test\.go$''',
+  '''^traffic/signals_test\.go$''',
+]
+
+# --- deliberate GitHub PAT fixtures in tests ---------------------------------
+[[allowlists]]
+description = "github-pat fixtures in tests"
+targetRules = ["github-pat"]
+paths = [
+  '''^chatbridge/outbound_test\.go$''',
+  '''^traffic/signals_test\.go$''',
+]
+
+# --- deliberate Stripe key fixtures in tests ---------------------------------
+[[allowlists]]
+description = "stripe-access-token fixtures in tests"
+targetRules = ["stripe-access-token"]
+paths = [
+  '''^agent/causal_topology_envelope_test\.go$''',
+  '''^agent/passive_signals_test\.go$''',
+  '''^agent/scoped_facts_compaction_test\.go$''',
+  '''^server/passive_signals_test\.go$''',
+  '''^traffic/causal_test\.go$''',
+  '''^traffic/deception_test\.go$''',
+  '''^traffic/signals_test\.go$''',
+]
+
+# --- deliberate JWT fixtures in tests ----------------------------------------
+[[allowlists]]
+description = "jwt fixtures in tests"
+targetRules = ["jwt"]
+paths = [
+  '''^agent/debrief_test\.go$''',
+  '''^agent/passive_signals_test\.go$''',
+  '''^agent/reassessment_test\.go$''',
+  '''^traffic/causal_test\.go$''',
+]
+
+# --- deliberate curl credential fixtures in tests ----------------------------
+[[allowlists]]
+description = "curl-auth-user fixtures in tests"
+targetRules = ["curl-auth-user"]
+paths = [
+  '''^agent/auto_checkpoint_test\.go$''',
+  '''^agent/wrapup_checkpoint_test\.go$''',
+  '''^chatbridge/outbound_test\.go$''',
+  '''^intercept/target_test\.go$''',
+]
+
+[[allowlists]]
+description = "curl-auth-header fixtures in tests"
+targetRules = ["curl-auth-header"]
+paths = [
+  '''^agent/debrief_test\.go$''',
+  '''^agent/interrupted_calls_test\.go$''',
+  '''^agent/wrapup_checkpoint_test\.go$''',
+  '''^db/tools_secrets_test\.go$''',
+]
+
+# --- generic-api-key fixtures in tests and browser helper scripts ------------
+[[allowlists]]
+description = "generic-api-key fixtures in tests and browser helper scripts"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^agent/agentic_guards_test\.go$''',
+  '''^agent/observation_blindspots_test\.go$''',
+  '''^agent/passive_signals_test\.go$''',
+  '''^android/staticfacts_test\.go$''',
+  '''^chatbridge/outbound_test\.go$''',
+  '''^db/coverage_epochs_test\.go$''',
+  '''^evidence/testmain_test\.go$''',
+  '''^jepa_service/tests/test_features\.py$''',
+  '''^notify/mask_short_hint_test\.go$''',
+  '''^notify/mask_test\.go$''',
+  '''^notify/redact_test\.go$''',
+  '''^server/auth_test\.go$''',
+  '''^server/envseal_linux_test\.go$''',
+  '''^server/notify_api_test\.go$''',
+  '''^server/passive_signals_test\.go$''',
+  '''^server/testmain_test\.go$''',
+  '''^sourceintel/extract_test\.go$''',
+  '''^sourceintel/redact_url_and_signature_test\.go$''',
+  '''^traffic/capture_trust_test\.go$''',
+  '''^traffic/causal_test\.go$''',
+  '''^traffic/deception_redact_path_test\.go$''',
+  '''^traffic/rewrite/credential_test\.go$''',
+  '''^traffic/signals_redact_compound_test\.go$''',
+  '''^traffic/signals_redact_labels_test\.go$''',
+  '''^traffic/signals_test\.go$''',
+  '''^web/scripts/dnslog-browser\.py$''',
+  '''^web/scripts/dreamer-facts-browser\.py$''',
+  '''^web/scripts/dreamer-settings-browser\.py$''',
+  '''^web/scripts/ssrf-verification-browser\.py$''',
+]
+
+# --- reviewed false positives ------------------------------------------------
+
+# Dockerfile.mcp-rea pins third-party archives by SHA-256; the generic-api-key
+# rule reads the 64-hex digest as a key. Only these two exact ARG lines match.
+[[allowlists]]
+description = "FRIDA_NAPI_SHA256_* pins are checksums, not credentials"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^Dockerfile\.mcp-rea$''']
+regexTarget = "match"
+regexes = ['''FRIDA_NAPI_SHA256_(AMD64|ARM64)=[0-9a-f]{64}''']
+
+# wordlists/fetch-seclists.sh pins an upstream commit; the 40-hex revision is
+# not a credential.
+[[allowlists]]
+description = "APILIST_REV pin is a commit hash, not a credential"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^wordlists/fetch-seclists\.sh$''']
+regexTarget = "match"
+regexes = ['''APILIST_REV="[0-9a-f]{40}"''']
+
+# .github/workflows/ci.yml used to declare this literal test key. A later commit
+# replaced it with a per-run `openssl rand` value; the old commit stays in
+# history, so the exact removed value is approved instead of the file.
+[[allowlists]]
+description = "removed test-only ARTEX_SECRET_KEY literal in ci.yml history"
+targetRules = ["generic-api-key"]
+regexes = ['''9f2c6b1e4d8a7053c1e9b7d5a3f8062412ee7c5b9d1a0f3e6c8b2d4a7f9153cd''']

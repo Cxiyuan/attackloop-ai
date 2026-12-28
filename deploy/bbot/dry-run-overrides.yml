@@ -1,0 +1,32 @@
+# Overrides for the throwaway HOME config of both strict bbot dry-runs: the
+# Dockerfile passes this file to merge-bbot-config.py --overrides, which deep-merges
+# it on top of the image config, so keys are merged structurally instead of being
+# appended as YAML text. It never reaches the image runtime config, so real scans
+# keep DNS enabled.
+#
+# A dry-run never resolves its target, but bbot still builds the DNS helper from
+# the system resolvers; in the --network=none RUN that can fail or log errors
+# depending on the build container's resolv.conf. DNS is therefore disabled here.
+#
+# speculate is an internal module that bbot enables by default (bbot/defaults.yml
+# has `speculate: True`) and it watches DNS_NAME, so bbot 3.1.0's preset.bake()
+# rejects `dns.disable: true` with it enabled:
+#
+#   [ERRR] dnsresolve is required by these enabled modules but is disabled: speculate.
+#
+# dnsresolve is the resolver module itself. With dns.disable: true its setup()
+# returns a soft failure ("DNS resolution is disabled in the config"), which bbot
+# logs as
+#
+#   [INFO] Setup soft-failed for dnsresolve: DNS resolution is disabled in the config
+#
+# check-bbot-dry-run.py rejects any "Setup soft-failed" record, so the resolver
+# module is turned off here instead of being left to fail. Nothing in the dry-run
+# needs it: no enabled internal or -m module watches DNS_NAME (portscan and
+# speculate, the two that do, are out), which
+# scripts/release/check-bbot-dns-disabled-modules.py verifies against the installed
+# bbot sources before both dry-runs, together with this switch.
+dns:
+  disable: true
+speculate: false
+dnsresolve: false

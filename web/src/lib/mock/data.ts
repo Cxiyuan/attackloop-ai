@@ -3506,9 +3506,9 @@ export const tools: Tool[] = [
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 export const settings: Settings = {
-  traffic_capture: true,
+  traffic_capture: false,
   redteam_exploitation_enabled: false,
-  agent_traffic_binding: true,
+  agent_traffic_binding: false,
   llm_record: false,
   web_search_enabled: true,
   web_search_backend: "ddgs",

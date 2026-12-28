@@ -67,24 +67,25 @@ export function MainContent({ children }: { children: ReactNode }) {
       </div>
     ) : null;
 
-  const updateBanner = latest && RELEASES_URL ? (
-    <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
-      <a href={RELEASES_URL} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
-        {t("ARTEX {version} is available. See the release notes.", { version: latest })}
-      </a>
-      <button
-        type="button"
-        aria-label={t("Dismiss update notice")}
-        className="text-muted-foreground hover:text-foreground"
-        onClick={() => {
-          setLocalStorageValue(UPDATE_DISMISSED_KEY, latest);
-          setLatest("");
-        }}
-      >
-        <X className="size-3.5" />
-      </button>
-    </div>
-  ) : null;
+  const updateBanner =
+    latest && RELEASES_URL ? (
+      <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
+        <a href={RELEASES_URL} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
+          {t("ARTEX {version} is available. See the release notes.", { version: latest })}
+        </a>
+        <button
+          type="button"
+          aria-label={t("Dismiss update notice")}
+          className="text-muted-foreground hover:text-foreground"
+          onClick={() => {
+            setLocalStorageValue(UPDATE_DISMISSED_KEY, latest);
+            setLatest("");
+          }}
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
+    ) : null;
 
   if (isFullBleed(pathname)) {
     return (

@@ -1,0 +1,42 @@
+# artex-bbot-config-v2
+# Module configuration baked into the ARTEX image.
+#
+# The bbot wrapper (/usr/local/bin/bbot, built from scripts/release/bbot-wrapper.sh)
+# runs scripts/release/merge-bbot-config.py against $HOME/.config/bbot/bbot.yml on
+# every invocation. The merger deep-merges the keys this image owns: the
+# gowitness/medusa/legba module entries below and the top-level `deps` block. Image
+# keys win, and operator sub-keys the image does not set are preserved, as is the
+# rest of the config. The old file is backed up once to bbot.yml.artex-backup. A
+# failed or unreadable merge is fail-closed: the wrapper exits instead of scanning
+# with the upstream URLs.
+# The merge rewrites the file from its YAML values, so comments in an existing
+# config are not kept; bbot.yml.artex-backup holds the original bytes.
+# This covers executor-run scans (HOME=/app/data/exec-home), not only root, and
+# updates existing deployments instead of only seeding a missing file.
+# The referenced data files are installed by deploy/bbot/fetch-data.sh under
+# /opt/bbot-deps/data and are world-readable.
+#
+# gowitness uses the pinned apt chromium (installed on both architectures).
+# medusa and legba read the baked SecLists wordlists instead of the upstream
+# URLs; retirejs is patched to read
+# /opt/bbot-deps/data/retire/jsrepository-v4.json (its config has no repo path).
+modules:
+  gowitness:
+    chrome_path: /usr/bin/chromium
+  medusa:
+    snmp_wordlist: /opt/bbot-deps/data/seclists/snmp-communities.txt
+  legba:
+    ssh_wordlist: /opt/bbot-deps/data/seclists/ssh-betterdefaultpasslist.txt
+    ftp_wordlist: /opt/bbot-deps/data/seclists/ftp-betterdefaultpasslist.txt
+    telnet_wordlist: /opt/bbot-deps/data/seclists/telnet-betterdefaultpasslist.txt
+    vnc_wordlist: /opt/bbot-deps/data/seclists/vnc-betterdefaultpasslist.txt
+    mssql_wordlist: /opt/bbot-deps/data/seclists/mssql-betterdefaultpasslist.txt
+    mysql_wordlist: /opt/bbot-deps/data/seclists/mysql-betterdefaultpasslist.txt
+    postgresql_wordlist: /opt/bbot-deps/data/seclists/postgres-betterdefaultpasslist.txt
+# Module dependencies come from the build (requirements-bbot-modules.lock), so the
+# dependency installer is off in the config as well as on the command line: the
+# wrapper passes --no-deps and appends `deps.behavior=disable` as the last config
+# value. This key is the file-level part, and the merger applies it to existing
+# $HOME configs; operator sub-keys under `deps` (e.g. deps.ffuf.version) are kept.
+deps:
+  behavior: disable
