@@ -261,6 +261,19 @@ func TestSandboxShellFullLifecycleUsesExactTargetsAndHexSend(t *testing.T) {
 			if taskID != "task-7" {
 				t.Errorf("unexpected taskID %q", taskID)
 			}
+			// The launcher's status file is read and removed in the worker. Those are
+			// the only commands this package runs that are not tmux calls.
+			if len(req.Argv) > 0 && (req.Argv[0] == "cat" || req.Argv[0] == "rm") {
+				sep := slices.Index(req.Argv, "--")
+				if sep < 1 || sep+1 >= len(req.Argv) {
+					t.Errorf("exit-file helper must separate options from the path with '--': %#v", req.Argv)
+					return sandbox.ExecResponse{ExitCode: 1}, nil
+				}
+				if !strings.HasSuffix(req.Argv[sep+1], ".exit") {
+					t.Errorf("exit-file helper path is not a session status file: %#v", req.Argv)
+				}
+				return sandbox.ExecResponse{ExitCode: 0}, nil
+			}
 			if len(req.Argv) < 4 || req.Argv[0] != "tmux" || req.Argv[1] != "-S" || req.Argv[2] != "/tmp/artex-shell-task-7.sock" {
 				t.Errorf("unexpected tmux prefix argv: %#v", req.Argv)
 			}
