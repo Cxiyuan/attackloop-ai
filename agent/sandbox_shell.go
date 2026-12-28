@@ -365,7 +365,8 @@ func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolCo
 // deterministically instead of racing a real tmux server.
 var sandboxPaneDeadStatus = func(ctx context.Context, sock, sid string, tc *actool.ToolContext) (string, error) {
 	stResp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
+		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid),
+		"#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}",
 	}, tc, 5000)
 	if err != nil {
 		return "", err
@@ -380,69 +381,89 @@ var sandboxPaneDeadStatus = func(ctx context.Context, sock, sid string, tc *acto
 }
 
 const (
-	// tmux sets pane_dead before it fills pane_dead_status, so a pane that just
-	// exited can be reported as dead with an empty status. Re-reading is bounded:
-	// at most 15 attempts, 15ms apart, and never past the 200ms budget.
-	paneDeadStatusAttempts = 15
+	// tmux sets pane_dead before it fills pane_dead_status. A dead pane with an
+	// empty status is re-read until the caller's own wait budget is spent (the
+	// startup grace of shell_open, the timeout of shell_read), 15ms apart.
 	paneDeadStatusInterval = 15 * time.Millisecond
-	paneDeadStatusBudget   = 200 * time.Millisecond
+	// Default budget for the callers that only check the state before acting:
+	// sending input, or deciding whether a session is still running.
+	sandboxShellDeadWait = 2 * time.Second
 )
 
-// parsePaneDeadStatus splits one probe line into "dead" and the exit code, which
-// is nil while tmux has not filled pane_dead_status yet.
-func parsePaneDeadStatus(raw string) (bool, *int) {
-	parts := strings.SplitN(strings.TrimSpace(raw), "\t", 2)
+// parsePaneDeadStatus splits one probe line into "dead", the exit code (nil while
+// tmux has not filled pane_dead_status yet) and the killing signal ("" or "0"
+// when the child exited normally).
+func parsePaneDeadStatus(raw string) (bool, *int, string) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "\t", 3)
 	dead := len(parts) > 0 && parts[0] == "1"
-	if !dead || len(parts) < 2 || parts[1] == "" {
-		return dead, nil
+	if !dead {
+		return false, nil, ""
 	}
-	code, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return dead, nil
+	var code *int
+	if len(parts) > 1 && parts[1] != "" {
+		if n, err := strconv.Atoi(parts[1]); err == nil {
+			code = &n
+		}
 	}
-	return dead, &code
+	signal := ""
+	if len(parts) > 2 {
+		signal = parts[2]
+	}
+	return true, code, signal
+}
+
+// sandboxKilledBySignal reports whether the probe says the pane died from a
+// signal. Such a pane never publishes pane_dead_status, so waiting for one would
+// spend the whole budget for nothing.
+func sandboxKilledBySignal(signal string) bool {
+	return signal != "" && signal != "0"
 }
 
 // sandboxPaneState reports whether a pane is dead and, when it is, its exit code.
-// A dead pane whose status is still empty is re-read for a bounded time so a
-// caller never sees "exited" without the code tmux is about to publish; after the
-// budget it reports the dead pane with a nil code, exactly as before.
-func sandboxPaneState(ctx context.Context, sock, sid string, tc *actool.ToolContext) (bool, *int, error) {
+// A dead pane with no status and no signal is re-read until deadWait is spent, so
+// a caller never sees "exited" without the code tmux is about to publish. A pane
+// killed by a signal, or one still without a status when the budget runs out, is
+// reported dead with a nil code, exactly as before.
+func sandboxPaneState(ctx context.Context, sock, sid string, tc *actool.ToolContext, deadWait time.Duration) (bool, *int, error) {
 	raw, err := sandboxPaneDeadStatus(ctx, sock, sid, tc)
 	if err != nil {
 		return false, nil, err
 	}
-	dead, code := parsePaneDeadStatus(raw)
-	if !dead || code != nil {
+	dead, code, signal := parsePaneDeadStatus(raw)
+	if !dead || code != nil || sandboxKilledBySignal(signal) {
 		return dead, code, nil
 	}
-	deadline := time.Now().Add(paneDeadStatusBudget)
-	for attempt := 0; attempt < paneDeadStatusAttempts; attempt++ {
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
-			break
+	deadline := time.Now().Add(deadWait)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
+			return true, nil, nil
+		}
+		wait := paneDeadStatusInterval
+		if remaining < wait {
+			wait = remaining
 		}
 		select {
 		case <-ctx.Done():
 			return true, nil, nil
-		case <-time.After(paneDeadStatusInterval):
+		case <-time.After(wait):
 		}
 		raw, err = sandboxPaneDeadStatus(ctx, sock, sid, tc)
 		if err != nil {
 			return true, nil, err
 		}
-		dead, code = parsePaneDeadStatus(raw)
+		dead, code, signal = parsePaneDeadStatus(raw)
 		if !dead {
 			// The pane came back (a respawn): report live, not exited.
 			return false, nil, nil
 		}
-		if code != nil {
+		if code != nil || sandboxKilledBySignal(signal) {
 			return true, code, nil
 		}
 	}
-	return true, nil, nil
 }
 
-func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.ToolContext, screen bool, maxLines, maxBytes int) (output string, running bool, exitCode *int, truncated bool, err error) {
+func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.ToolContext, deadWait time.Duration, screen bool, maxLines, maxBytes int) (output string, running bool, exitCode *int, truncated bool, err error) {
 	exists, err := hasSandboxTmuxSession(ctx, sock, sid, tc)
 	if err != nil {
 		return "", false, nil, false, err
@@ -450,7 +471,7 @@ func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.To
 	if !exists {
 		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
 	}
-	dead, exitCode, err := sandboxPaneState(ctx, sock, sid, tc)
+	dead, exitCode, err := sandboxPaneState(ctx, sock, sid, tc, deadWait)
 	if err != nil {
 		return "", false, nil, false, err
 	}
@@ -482,7 +503,8 @@ func waitSandboxTmuxSettled(ctx context.Context, sock, sid string, tc *actool.To
 	lastChange := time.Now()
 	first := true
 	for {
-		out, run, ec, trunc, capErr := captureSandboxTmuxPane(ctx, sock, sid, tc, false, sandboxShellDefLines, sandboxShellDefBytes)
+		deadWait := time.Until(deadline)
+		out, run, ec, trunc, capErr := captureSandboxTmuxPane(ctx, sock, sid, tc, deadWait, false, sandboxShellDefLines, sandboxShellDefBytes)
 		if capErr != nil {
 			return "", "error", false, nil, false, capErr
 		}
@@ -614,7 +636,7 @@ func newSandboxShellOpen() actool.CoreTool {
 		}
 
 		if mode == "hands-free" {
-			_, running, ec, _, capErr := captureSandboxTmuxPane(ctx, sock, sid, tc, false, 10, 1024)
+			_, running, ec, _, capErr := captureSandboxTmuxPane(ctx, sock, sid, tc, sandboxShellDeadWait, false, 10, 1024)
 			res := map[string]any{"session_id": sid, "state": "running", "running": true}
 			if capErr == nil && !running {
 				res["state"] = "exited"
@@ -711,7 +733,7 @@ func newSandboxShellSend() actool.CoreTool {
 		}
 
 		// Verify exact session exists and is running before sending input.
-		_, running, ec, _, err := captureSandboxTmuxPane(ctx, sock, a.SessionID, tc, false, 10, 1024)
+		_, running, ec, _, err := captureSandboxTmuxPane(ctx, sock, a.SessionID, tc, sandboxShellDeadWait, false, 10, 1024)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
@@ -820,7 +842,7 @@ func newSandboxShellRead() actool.CoreTool {
 		}
 		maxLines := clampInt(a.MaxLines, sandboxShellDefLines, 1, sandboxShellMaxLines)
 		maxBytes := clampInt(a.MaxBytes, sandboxShellDefBytes, 256, sandboxShellMaxBytes)
-		out, running, ec, trunc, err := captureSandboxTmuxPane(ctx, sock, a.SessionID, tc, view == "screen", maxLines, maxBytes)
+		out, running, ec, trunc, err := captureSandboxTmuxPane(ctx, sock, a.SessionID, tc, sandboxShellDeadWait, view == "screen", maxLines, maxBytes)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}

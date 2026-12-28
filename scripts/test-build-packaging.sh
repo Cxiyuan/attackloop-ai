@@ -29,7 +29,8 @@ run_case() (
   label="$1" goos="$2" custom_name="$3"
   fixture="$tmp/$label"
   mkdir -p "$fixture"/{skills,wordlists,server/webui/dist}
-  cp "$repo/build.sh" "$repo/start.sh" "$repo/start.bat" "$repo/config.example.json" "$fixture/"
+  cp "$repo/build.sh" "$repo/start.sh" "$repo/start.bat" "$repo/config.example.json" \
+     "$repo/THIRD_PARTY_NOTICES.md" "$fixture/"
   printf 'fixture\n' > "$fixture/skills/fixture.txt"
   printf 'fixture\n' > "$fixture/wordlists/fixture.txt"
   cd "$fixture"
@@ -57,6 +58,9 @@ launcher = "start.bat" if goos == "windows" else "start.sh"
 with zipfile.ZipFile(fixture / "packages" / f"{name}.zip") as archive:
     assert f"{name}/{binary}" in archive.namelist(), f"missing launcher executable: {binary}"
     assert f"{name}/{launcher}" in archive.namelist(), f"missing launcher: {launcher}"
+    # build.sh fails closed when the notice is absent, so the package must carry
+    # it; assert the zip itself, not just the fixture.
+    assert f"{name}/THIRD_PARTY_NOTICES.md" in archive.namelist(), "missing THIRD_PARTY_NOTICES.md"
     archive.extractall(fixture / "unpacked")
     # ZipFile.extractall does not apply the Unix permissions stored by zip.
     for entry in archive.infolist():

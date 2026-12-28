@@ -531,10 +531,10 @@ func TestInteractiveShellSurfacesPolicyRefusal(t *testing.T) {
 }
 
 // tmux sets pane_dead before it fills pane_dead_status, so a pane that just
-// exited can be reported dead with an empty status. The probe is a variable, so
-// these cases drive that window deterministically instead of racing a real tmux
-// server: the contract is that a dead pane is reported with its exit code once
-// tmux publishes it, within a bounded wait.
+// exited can be reported dead with an empty status and no signal. The probe is a
+// variable, so these cases drive that window deterministically instead of racing a
+// real tmux server: the contract is that a dead pane is reported with its exit
+// code once tmux publishes it, within the caller's wait budget.
 func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 	restore := sandboxPaneDeadStatus
 	t.Cleanup(func() { sandboxPaneDeadStatus = restore })
@@ -552,8 +552,8 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 	}
 
 	t.Run("status arrives after a few reads", func(t *testing.T) {
-		calls := scripted("1\t", "1\t", "1\t7")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		calls := scripted("1\t\t", "1\t\t", "1\t7\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -565,10 +565,10 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("status never arrives stays bounded", func(t *testing.T) {
-		calls := scripted("1\t")
+	t.Run("status never arrives stays within the budget", func(t *testing.T) {
+		calls := scripted("1\t\t")
 		start := time.Now()
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 100*time.Millisecond)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -576,17 +576,35 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 		if !dead || code != nil {
 			t.Fatalf("dead=%v code=%v, want a dead pane with no code", dead, code)
 		}
-		if got := calls(); got < 10 || got > 1+paneDeadStatusAttempts {
-			t.Fatalf("probe ran %d times, want between 11 and %d", got, 1+paneDeadStatusAttempts)
+		if got := calls(); got < 2 {
+			t.Fatalf("probe ran %d times, want it to re-read at least once", got)
 		}
-		if elapsed > paneDeadStatusBudget+500*time.Millisecond {
-			t.Fatalf("waited %v, want at most the %v budget plus slack", elapsed, paneDeadStatusBudget)
+		if elapsed > 100*time.Millisecond+600*time.Millisecond {
+			t.Fatalf("waited %v, want at most the 100ms budget plus slack", elapsed)
+		}
+	})
+
+	t.Run("a killed pane does not wait for a status", func(t *testing.T) {
+		calls := scripted("1\t\t15")
+		start := time.Now()
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dead || code != nil {
+			t.Fatalf("dead=%v code=%v, want a dead pane killed by a signal", dead, code)
+		}
+		if got := calls(); got != 1 {
+			t.Fatalf("probe ran %d times, want 1", got)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("waited %v for a killed pane, want no wait", elapsed)
 		}
 	})
 
 	t.Run("code from the first read does not poll", func(t *testing.T) {
-		calls := scripted("1\t7")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		calls := scripted("1\t7\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
 		if err != nil || !dead || code == nil || *code != 7 {
 			t.Fatalf("dead=%v code=%v err=%v, want dead with 7", dead, code, err)
 		}
@@ -596,8 +614,8 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 	})
 
 	t.Run("live pane does not poll", func(t *testing.T) {
-		calls := scripted("0\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		calls := scripted("0\t\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
 		if err != nil || dead || code != nil {
 			t.Fatalf("dead=%v code=%v err=%v, want a live pane", dead, code, err)
 		}
@@ -607,8 +625,8 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 	})
 
 	t.Run("pane respawns while polling", func(t *testing.T) {
-		calls := scripted("1\t", "0\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		calls := scripted("1\t\t", "0\t\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
 		if err != nil || dead || code != nil {
 			t.Fatalf("dead=%v code=%v err=%v, want a live pane after respawn", dead, code, err)
 		}
@@ -621,34 +639,39 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 		sandboxPaneDeadStatus = func(context.Context, string, string, *actool.ToolContext) (string, error) {
 			return "", fmt.Errorf("session not found: s1")
 		}
-		if _, _, err := sandboxPaneState(t.Context(), "sock", "s1", nil); err == nil {
+		if _, _, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second); err == nil {
 			t.Fatal("want the probe error, got nil")
 		}
 	})
 }
 
-// parsePaneDeadStatus is what turns one tmux answer into a state; the values
-// above only make sense if this stays literal.
+// parsePaneDeadStatus is what turns one tmux answer into a state; the cases above
+// only make sense if this stays literal.
 func TestParsePaneDeadStatus(t *testing.T) {
 	code := func(n int) *int { return &n }
 
 	cases := []struct {
-		raw  string
-		dead bool
-		code *int
+		raw    string
+		dead   bool
+		code   *int
+		signal string
 	}{
-		{"1\t7", true, code(7)},
-		{"1\t0", true, code(0)},
-		{"1\t", true, nil},
-		{"1\t\n", true, nil},
-		{"1\tnotanumber", true, nil},
-		{"0\t", false, nil},
-		{"0\t7", false, nil},
+		{"1\t7\t", true, code(7), ""},
+		{"1\t0\t", true, code(0), ""},
+		{"1\t\t", true, nil, ""},
+		{"1\t\n", true, nil, ""},
+		{"1\tnotanumber\t", true, nil, ""},
+		{"1\t\t15", true, nil, "15"},
+		{"0\t\t", false, nil, ""},
+		{"0\t7\t", false, nil, ""},
 	}
 	for _, tc := range cases {
-		dead, got := parsePaneDeadStatus(tc.raw)
+		dead, got, signal := parsePaneDeadStatus(tc.raw)
 		if dead != tc.dead {
 			t.Errorf("%q: dead=%v, want %v", tc.raw, dead, tc.dead)
+		}
+		if signal != tc.signal {
+			t.Errorf("%q: signal=%q, want %q", tc.raw, signal, tc.signal)
 		}
 		switch {
 		case tc.code == nil && got != nil:
