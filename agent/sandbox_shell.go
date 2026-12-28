@@ -360,6 +360,88 @@ func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolCo
 	return out, nil
 }
 
+// sandboxPaneDeadStatus reads one "#{pane_dead}\t#{pane_dead_status}" line for a
+// pane. It is a variable so a test can drive tmux's delayed-status window
+// deterministically instead of racing a real tmux server.
+var sandboxPaneDeadStatus = func(ctx context.Context, sock, sid string, tc *actool.ToolContext) (string, error) {
+	stResp, err := sandboxShellExec(ctx, []string{
+		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
+	}, tc, 5000)
+	if err != nil {
+		return "", err
+	}
+	if refusal := sandboxRefusal(stResp); refusal != nil {
+		return "", refusal
+	}
+	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
+		return "", fmt.Errorf("session not found: %s", sid)
+	}
+	return stResp.Stdout, nil
+}
+
+const (
+	// tmux sets pane_dead before it fills pane_dead_status, so a pane that just
+	// exited can be reported as dead with an empty status. Re-reading is bounded:
+	// at most 15 attempts, 15ms apart, and never past the 200ms budget.
+	paneDeadStatusAttempts = 15
+	paneDeadStatusInterval = 15 * time.Millisecond
+	paneDeadStatusBudget   = 200 * time.Millisecond
+)
+
+// parsePaneDeadStatus splits one probe line into "dead" and the exit code, which
+// is nil while tmux has not filled pane_dead_status yet.
+func parsePaneDeadStatus(raw string) (bool, *int) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "\t", 2)
+	dead := len(parts) > 0 && parts[0] == "1"
+	if !dead || len(parts) < 2 || parts[1] == "" {
+		return dead, nil
+	}
+	code, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return dead, nil
+	}
+	return dead, &code
+}
+
+// sandboxPaneState reports whether a pane is dead and, when it is, its exit code.
+// A dead pane whose status is still empty is re-read for a bounded time so a
+// caller never sees "exited" without the code tmux is about to publish; after the
+// budget it reports the dead pane with a nil code, exactly as before.
+func sandboxPaneState(ctx context.Context, sock, sid string, tc *actool.ToolContext) (bool, *int, error) {
+	raw, err := sandboxPaneDeadStatus(ctx, sock, sid, tc)
+	if err != nil {
+		return false, nil, err
+	}
+	dead, code := parsePaneDeadStatus(raw)
+	if !dead || code != nil {
+		return dead, code, nil
+	}
+	deadline := time.Now().Add(paneDeadStatusBudget)
+	for attempt := 0; attempt < paneDeadStatusAttempts; attempt++ {
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return true, nil, nil
+		case <-time.After(paneDeadStatusInterval):
+		}
+		raw, err = sandboxPaneDeadStatus(ctx, sock, sid, tc)
+		if err != nil {
+			return true, nil, err
+		}
+		dead, code = parsePaneDeadStatus(raw)
+		if !dead {
+			// The pane came back (a respawn): report live, not exited.
+			return false, nil, nil
+		}
+		if code != nil {
+			return true, code, nil
+		}
+	}
+	return true, nil, nil
+}
+
 func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.ToolContext, screen bool, maxLines, maxBytes int) (output string, running bool, exitCode *int, truncated bool, err error) {
 	exists, err := hasSandboxTmuxSession(ctx, sock, sid, tc)
 	if err != nil {
@@ -368,26 +450,11 @@ func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.To
 	if !exists {
 		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
 	}
-	stResp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
-	}, tc, 5000)
+	dead, exitCode, err := sandboxPaneState(ctx, sock, sid, tc)
 	if err != nil {
 		return "", false, nil, false, err
 	}
-	if refusal := sandboxRefusal(stResp); refusal != nil {
-		return "", false, nil, false, refusal
-	}
-	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
-		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
-	}
-	parts := strings.SplitN(strings.TrimSpace(stResp.Stdout), "\t", 2)
-	dead := len(parts) > 0 && parts[0] == "1"
 	running = !dead
-	if dead && len(parts) > 1 && parts[1] != "" {
-		if n, parseErr := strconv.Atoi(parts[1]); parseErr == nil {
-			exitCode = &n
-		}
-	}
 
 	argv := []string{"tmux", "-S", sock, "capture-pane", "-p", "-J", "-t", exactPaneTarget(sid)}
 	if !screen {

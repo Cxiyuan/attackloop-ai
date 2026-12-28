@@ -529,3 +529,132 @@ func TestInteractiveShellSurfacesPolicyRefusal(t *testing.T) {
 		t.Fatalf("hasSandboxTmuxSession error = %v, want the wrapper's refusal", err)
 	}
 }
+
+// tmux sets pane_dead before it fills pane_dead_status, so a pane that just
+// exited can be reported dead with an empty status. The probe is a variable, so
+// these cases drive that window deterministically instead of racing a real tmux
+// server: the contract is that a dead pane is reported with its exit code once
+// tmux publishes it, within a bounded wait.
+func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
+	restore := sandboxPaneDeadStatus
+	t.Cleanup(func() { sandboxPaneDeadStatus = restore })
+
+	scripted := func(responses ...string) func() int {
+		calls := 0
+		sandboxPaneDeadStatus = func(context.Context, string, string, *actool.ToolContext) (string, error) {
+			calls++
+			if calls <= len(responses) {
+				return responses[calls-1], nil
+			}
+			return responses[len(responses)-1], nil
+		}
+		return func() int { return calls }
+	}
+
+	t.Run("status arrives after a few reads", func(t *testing.T) {
+		calls := scripted("1\t", "1\t", "1\t7")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dead || code == nil || *code != 7 {
+			t.Fatalf("dead=%v code=%v, want a dead pane with code 7", dead, code)
+		}
+		if got := calls(); got != 3 {
+			t.Fatalf("probe ran %d times, want 3 (one per scripted answer)", got)
+		}
+	})
+
+	t.Run("status never arrives stays bounded", func(t *testing.T) {
+		calls := scripted("1\t")
+		start := time.Now()
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dead || code != nil {
+			t.Fatalf("dead=%v code=%v, want a dead pane with no code", dead, code)
+		}
+		if got := calls(); got < 10 || got > 1+paneDeadStatusAttempts {
+			t.Fatalf("probe ran %d times, want between 11 and %d", got, 1+paneDeadStatusAttempts)
+		}
+		if elapsed > paneDeadStatusBudget+500*time.Millisecond {
+			t.Fatalf("waited %v, want at most the %v budget plus slack", elapsed, paneDeadStatusBudget)
+		}
+	})
+
+	t.Run("code from the first read does not poll", func(t *testing.T) {
+		calls := scripted("1\t7")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil || !dead || code == nil || *code != 7 {
+			t.Fatalf("dead=%v code=%v err=%v, want dead with 7", dead, code, err)
+		}
+		if got := calls(); got != 1 {
+			t.Fatalf("probe ran %d times, want 1", got)
+		}
+	})
+
+	t.Run("live pane does not poll", func(t *testing.T) {
+		calls := scripted("0\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil || dead || code != nil {
+			t.Fatalf("dead=%v code=%v err=%v, want a live pane", dead, code, err)
+		}
+		if got := calls(); got != 1 {
+			t.Fatalf("probe ran %d times, want 1", got)
+		}
+	})
+
+	t.Run("pane respawns while polling", func(t *testing.T) {
+		calls := scripted("1\t", "0\t")
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil || dead || code != nil {
+			t.Fatalf("dead=%v code=%v err=%v, want a live pane after respawn", dead, code, err)
+		}
+		if got := calls(); got != 2 {
+			t.Fatalf("probe ran %d times, want 2", got)
+		}
+	})
+
+	t.Run("probe failure is returned", func(t *testing.T) {
+		sandboxPaneDeadStatus = func(context.Context, string, string, *actool.ToolContext) (string, error) {
+			return "", fmt.Errorf("session not found: s1")
+		}
+		if _, _, err := sandboxPaneState(t.Context(), "sock", "s1", nil); err == nil {
+			t.Fatal("want the probe error, got nil")
+		}
+	})
+}
+
+// parsePaneDeadStatus is what turns one tmux answer into a state; the values
+// above only make sense if this stays literal.
+func TestParsePaneDeadStatus(t *testing.T) {
+	code := func(n int) *int { return &n }
+
+	cases := []struct {
+		raw  string
+		dead bool
+		code *int
+	}{
+		{"1\t7", true, code(7)},
+		{"1\t0", true, code(0)},
+		{"1\t", true, nil},
+		{"1\t\n", true, nil},
+		{"1\tnotanumber", true, nil},
+		{"0\t", false, nil},
+		{"0\t7", false, nil},
+	}
+	for _, tc := range cases {
+		dead, got := parsePaneDeadStatus(tc.raw)
+		if dead != tc.dead {
+			t.Errorf("%q: dead=%v, want %v", tc.raw, dead, tc.dead)
+		}
+		switch {
+		case tc.code == nil && got != nil:
+			t.Errorf("%q: code=%v, want nil", tc.raw, *got)
+		case tc.code != nil && (got == nil || *got != *tc.code):
+			t.Errorf("%q: code=%v, want %d", tc.raw, got, *tc.code)
+		}
+	}
+}
