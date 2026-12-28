@@ -484,6 +484,7 @@ COPY scripts/release/install-bbot-base.sh /tmp/install-bbot-base.sh
 COPY scripts/release/patch-bbot-modules.py /tmp/patch-bbot-modules.py
 COPY scripts/release/check-bbot-dry-run.py /tmp/check-bbot-dry-run.py
 COPY scripts/release/check-bbot-dns-disabled-modules.py /tmp/check-bbot-dns-disabled-modules.py
+COPY scripts/release/bbot-cache-preserve.sh /tmp/bbot-cache-preserve.sh
 COPY scripts/release/merge-bbot-config.py /opt/bbot-config/merge-bbot-config.py
 COPY scripts/release/bbot-wrapper.sh /usr/local/bin/bbot
 COPY scripts/release/bbot-cli-options.py /tmp/bbot-cli-options.py
@@ -717,10 +718,12 @@ RUN set -eux; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
-    # Keep the dependency installer's markers (the core-deps file in cache/ and
-    # cache/depsinstaller/): they are what makes the next scan skip
-    # install_core_deps() (apt/ansible), which the --network=none dry-run cannot do.
-    find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type d ! -name depsinstaller -exec rm -rf {} +; \
+    # Drop this run's cache but keep the dependency installer's markers (the
+    # core-deps hash file and depsinstaller/setup_status.json): they are what makes
+    # the next scan skip install_core_deps() (apt/ansible), which the --network=none
+    # dry-run below cannot do. The helper asserts that both survive; see
+    # scripts/release/bbot-cache-preserve.sh for how bbot names them.
+    sh /tmp/bbot-cache-preserve.sh /opt/bbot-deps/cache; \
     rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
@@ -744,18 +747,13 @@ RUN --network=none set -eux; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-offline.log "$modules" || { cat /tmp/bbot-offline.log; exit 1; }; \
     rm -f /tmp/bbot-offline.log /tmp/check-bbot-dry-run.py /tmp/check-bbot-dns-disabled-modules.py /tmp/dry-run-overrides.yml; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
-    # Keep the dependency installer's markers (the core-deps file in cache/ and
-    # cache/depsinstaller/): they are what makes the next scan skip
-    # install_core_deps() (apt/ansible), which the --network=none dry-run cannot do.
-    find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type d ! -name depsinstaller -exec rm -rf {} +; \
-    if ! find /opt/bbot-deps/cache -mindepth 1 -maxdepth 1 -type f -print -quit | grep -q .; then \
-      echo "warning: the dependency-installer core-deps marker did not survive the cache cleanup; a runtime scan may retry install_core_deps()" >&2; \
-    fi; \
+    sh /tmp/bbot-cache-preserve.sh /opt/bbot-deps/cache; \
     rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
-    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
+    install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache; \
+    rm -f /tmp/bbot-cache-preserve.sh
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
