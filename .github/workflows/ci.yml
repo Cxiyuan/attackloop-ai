@@ -382,6 +382,14 @@ jobs:
         # fail-closed.
         run: python scripts/release/test-bbot-cli-options.py
 
+      - name: Regression test the bounded image retries
+        # The web stage wraps npm ci / build:static in timeout+retry, and every
+        # other image bounds its apt/pip/npm/curl steps. This extracts those RUN
+        # bodies from the Dockerfiles and runs them against a fake npm and a
+        # timeout shim, so a future edit cannot quietly drop the bounds or skip a
+        # failing step.
+        run: python scripts/release/test-dockerfile-retries.py
+
       - name: Regression test the bbot wrapper
         # The wrapper is /usr/local/bin/bbot in the image: --no-deps always passed
         # and never duplicated, dependency-installing flags refused with exit 2,
