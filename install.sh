@@ -294,7 +294,8 @@ resolve_docker_sock(){
   if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then
     die "the Docker API socket $sock is not readable and writable by $(id -un); add that user to the engine's group or run a rootless engine"
   fi
-  if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
+  world_writable="$(find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null || true)"
+  if [ -n "$world_writable" ]; then
     die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
   fi
   DOCKER_SOCK_RESOLVED="$mount"

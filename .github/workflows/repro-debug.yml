@@ -37,9 +37,11 @@ env:
 
 jobs:
   layers:
-    name: layer diff (egress-proxy, runner)
+    name: layer diff (${{ matrix.image }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Two full --no-cache builds of the main image take most of this; the four
+    # images run as separate matrix legs.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +50,10 @@ jobs:
             dockerfile: Dockerfile.egress-proxy
           - image: runner
             dockerfile: Dockerfile.runner
+          - image: worker
+            dockerfile: Dockerfile.worker
+          - image: main
+            dockerfile: Dockerfile
     steps:
       - name: Checkout
         # actions/checkout v4.2.2
