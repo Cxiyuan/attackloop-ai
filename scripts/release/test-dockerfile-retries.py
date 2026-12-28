@@ -20,6 +20,10 @@ It also checks that the other images built by the release matrix bound their net
 steps: apt-get, pip/npm installs and curl downloads in Dockerfile.worker, .runner,
 .mcp-rea, .egress-proxy and .jepa carry a timeout and curl max-time.
 
+Finally it guards the deterministic-build fixes: hash-based .pyc in the worker image,
+no machine id in the image, no node compile cache or nuclei/ffuf/httpx state left in
+a layer that runs those tools, and no bbot module preload cache surviving a bbot run.
+
 Run with any Python 3 (no docker needed):
 
     python scripts/release/test-dockerfile-retries.py
@@ -265,6 +269,72 @@ def main() -> int:
             f"Dockerfile RUN #{index} removes the /var/cache/fontconfig directory instead of its contents"
         )
     assert font_runs >= 1, "no RUN installing fonts-* was found"
+
+    # 9. worker image: .pyc files must be hash-based, not timestamp-based, or two
+    #    builds of the same tree write different bytes (the source mtime is in the
+    #    .pyc header).
+    worker_bodies = list(all_run_bodies((ROOT / "Dockerfile.worker").read_text()))
+    compileall = [body for body in worker_bodies if "compileall" in body]
+    assert compileall, "Dockerfile.worker no longer precompiles the system modules"
+    for body in compileall:
+        assert "--invalidation-mode" in body, (
+            "Dockerfile.worker compileall does not pass --invalidation-mode; .pyc files "
+            "would embed the source mtime and differ between builds"
+        )
+        assert "unchecked-hash" in body or "checked-hash" in body, (
+            "Dockerfile.worker compileall uses the timestamp invalidation mode"
+        )
+
+    # 10. machine id: an image must not ship one (generated per build by a postinst).
+    machine_id = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+    for name in ("Dockerfile",):
+        for index, body in enumerate(all_run_bodies((ROOT / name).read_text()), 1):
+            if "apt-get install" not in body:
+                continue
+            for path in machine_id:
+                assert path in body, f"{name} RUN #{index}: apt RUN does not delete {path}"
+        final = list(all_run_bodies((ROOT / name).read_text()))[-1]
+        for path in machine_id:
+            assert path in final, f"{name}: the final RUN does not delete {path}"
+
+    # 11. node compile cache: disabled in the stage ENV and deleted by every RUN that
+    #     runs node or npm (it embeds build-host paths).
+    for name in ("Dockerfile", "Dockerfile.mcp-rea"):
+        text = (ROOT / name).read_text()
+        assert "NODE_DISABLE_COMPILE_CACHE=1" in text, (
+            f"{name}: node compile cache is not disabled for the stage"
+        )
+        for index, body in enumerate(all_run_bodies(text), 1):
+            if "npm " not in body and "node " not in body:
+                continue
+            assert "/tmp/node-compile-cache" in body, (
+                f"{name} RUN #{index}: runs node/npm but does not delete /tmp/node-compile-cache"
+            )
+
+    # 12. nuclei/ffuf/httpx per-run state must be deleted by the RUN that creates it
+    #     (the version checks) and by the last RUN of the image.
+    tool_state = ("/tmp/nuclei", "/root/.cache/nuclei", "/root/.config/ffuf", "/root/.config/httpx")
+    main_bodies = list(all_run_bodies((ROOT / "Dockerfile").read_text()))
+    assertions_run = [body for body in main_bodies if "nuclei -version" in body]
+    assert assertions_run, "the nuclei/ffuf/httpx version-check RUN is gone"
+    for body in assertions_run:
+        for path in tool_state:
+            assert path in body, f"the version-check RUN does not delete {path}"
+    for path in tool_state:
+        assert path in main_bodies[-1], f"the final RUN does not delete {path}"
+
+    # 13. bbot's module preload cache: the cache-preserving helper runs after the last
+    #     bbot call in the dry-runs, and earlier bbot runs delete the file explicitly.
+    for name in ("Dockerfile",):
+        for index, body in enumerate(all_run_bodies((ROOT / name).read_text()), 1):
+            if "bbot --dry-run" not in body and "bbot --version" not in body:
+                continue
+            last_bbot = max(body.rfind("bbot --dry-run"), body.rfind("bbot --version"))
+            tail = body[last_bbot:]
+            assert "bbot-cache-preserve.sh" in tail or "module_preload_cache" in tail or "cache/*" in tail, (
+                f"{name} RUN #{index}: runs bbot but neither preserves/cleans the cache nor "
+                "deletes module_preload_cache afterwards"
+            )
 
     print("dockerfile-retries tests: PASS")
     return 0

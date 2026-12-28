@@ -45,7 +45,8 @@ layout() {
         "$dir/tldextract/db" \
         "$dir/notes.txt" \
         "$dir/123-456" \
-        "$dir/12a"
+        "$dir/12a" \
+        "$dir/module_preload_cache"
   if [ -n "$2" ]; then
     touch "$dir/$2"
   fi
@@ -62,7 +63,7 @@ dir=$(layout negative -1234567890)
 if ! run_helper "$dir"; then
   fail "a valid cache layout failed: $(cat "$tmp/err")"
 else
-  for gone in retire_cache tldextract otherdir notes.txt 123-456 12a \
+  for gone in retire_cache tldextract otherdir notes.txt 123-456 12a module_preload_cache \
               depsinstaller/command_status depsinstaller/minimal_git.config; do
     if [ -e "$dir/$gone" ]; then
       fail "$gone was not removed from the cache"

@@ -146,7 +146,12 @@ RUN set -eux; \
 # artex-runner sets PYTHONPYCACHEPREFIX to this directory so Python never reads
 # a __pycache__ shipped inside /workspace. Prebuilding the system modules here
 # keeps imports from recompiling the stdlib and installed packages on every run.
+# unchecked-hash puts a hash of the source in each .pyc instead of the source's
+# mtime and size (timestamp mode is the default), so two builds of the same tree
+# write identical bytes; the runtime stat check is skipped, which is right for an
+# image whose sources never change under its feet.
 RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 \
+      --invalidation-mode unchecked-hash \
       $(python3 -c 'import os, sysconfig; dirs = [sysconfig.get_path("stdlib"), sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), "/usr/lib/python3/dist-packages"]; print(" ".join(dict.fromkeys(d for d in dirs if d and os.path.isdir(d))))')
 
 # Pinned platform-tools adb client. Google publishes Linux platform-tools only

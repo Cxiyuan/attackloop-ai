@@ -20,6 +20,10 @@ FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 ENV NEXT_TELEMETRY_DISABLED=1
+# Node's module compile cache lives in /tmp/node-compile-cache and embeds
+# build-host paths, so both build stages disable it and every node/npm RUN below
+# also deletes any residue.
+ENV NODE_DISABLE_COMPILE_CACHE=1
 # Bound every registry fetch: five retries with a 10s..120s backoff and a 120s
 # per-request timeout, so a stalled connection fails the step instead of hanging it
 # (a release run once sat in `npm ci` for 75 minutes before it was cancelled). The
@@ -44,7 +48,7 @@ RUN --mount=type=cache,target=/root/.npm set -eux; \
       if [ "$attempt" -ge 2 ]; then echo "npm ci failed on attempt $attempt" >&2; exit 1; fi; \
       echo "npm ci failed on attempt $attempt; removed node_modules and retrying" >&2; \
     done; \
-    rm -rf /root/.npm/_logs
+    rm -rf /root/.npm/_logs /tmp/node-compile-cache
 COPY web/ ./
 # Same bound for the Next.js build: 1800s cap, one retry after clearing .next/out.
 RUN --mount=type=cache,target=/src/web/.next/cache set -eux; \
@@ -59,7 +63,7 @@ RUN --mount=type=cache,target=/src/web/.next/cache set -eux; \
       if [ "$attempt" -ge 2 ]; then echo "npm run build:static failed on attempt $attempt" >&2; exit 1; fi; \
       echo "npm run build:static failed on attempt $attempt; cleared .next (except the cache mount) and out and retrying" >&2; \
     done; \
-    rm -rf /root/.npm/_logs
+    rm -rf /root/.npm/_logs /tmp/node-compile-cache
 
 # ------------------------------------------------------------- Go binary ---
 # Pinned to the exact Go release go.mod requires. The official image sets
@@ -166,7 +170,10 @@ ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
 # Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
 # builds that cache by walking the library directories in readdir order, so two
 # builds of the same package set write different bytes; it is a pure cache, and
-# the loader falls back to its default search paths when it is gone.
+# the loader falls back to its default search paths when it is gone. The same runs
+# also delete /etc/machine-id and /var/lib/dbus/machine-id: a dbus/systemd postinst
+# generates a random id during apt, images must not ship one, and systemd treats an
+# absent or empty id as uninitialized and generates it on first boot.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -180,7 +187,8 @@ RUN set -eux; \
       git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
-    rm -f /var/cache/ldconfig/aux-cache
+    rm -f /var/cache/ldconfig/aux-cache; \
+    rm -f /etc/machine-id /var/lib/dbus/machine-id
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; LEGBA_ARCH=x86_64; \
@@ -281,7 +289,8 @@ FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1
 # image from creating __pycache__ inside the locked layer.
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1 \
-    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false \
+    NODE_DISABLE_COMPILE_CACHE=1
 ARG TARGETARCH
 # Same fixed snapshot as the tools stage. Every direct package is pinned to the
 # version that snapshot's Packages indexes list (bookworm main/updates/security).
@@ -345,7 +354,8 @@ RUN set -eux; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
     rm -rf /var/cache/fontconfig/*; \
-    rm -f /var/cache/ldconfig/aux-cache
+    rm -f /var/cache/ldconfig/aux-cache; \
+    rm -f /etc/machine-id /var/lib/dbus/machine-id
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
@@ -377,7 +387,8 @@ RUN set -eux; \
     if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
     tar -xJf "/tmp/$asset" -C /usr/local --strip-components=1 --no-same-owner; \
     rm -f "/tmp/$asset"; \
-    node --version; npm --version
+    node --version; npm --version; \
+    rm -rf /tmp/node-compile-cache
 # Pinned, checksum-verified recon binaries and the sqlmap checkout from the tools stage,
 # plus the baked nuclei template set (see the tools stage for why it is baked).
 COPY --from=tools /out/ /usr/local/bin/
@@ -399,7 +410,10 @@ ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
     FFUF_WORDLISTS_DIR=/opt/wordlists
 # -duc is what keeps this a check rather than an update: `nuclei -tl` runs the
 # automatic nuclei/templates update check first, so it could replace the pinned set
-# with the latest release inside the layer we are about to inspect.
+# with the latest release inside the layer we are about to inspect. The RUN ends by
+# deleting the per-run state these version checks write (random /tmp/nuclei* dirs,
+# the nuclei index cache, ffuf's autocalibration data, httpx's config) plus node's
+# compile cache; nothing later in the image calls these tools.
 RUN set -eux; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
     nuclei -version >/dev/null; httpx -version; subfinder -version; katana -version; \
@@ -412,7 +426,8 @@ RUN set -eux; \
     test -f /opt/wordlists/api.txt; \
     test -f /opt/wordlists/subdomains.txt; \
     test -f /opt/wordlists/params.txt; \
-    wc -l /opt/wordlists/*.txt
+    wc -l /opt/wordlists/*.txt; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx
 
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
@@ -541,6 +556,7 @@ RUN set -eux; \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 
 # Preinstall Playwright MCP and CLI so no network download is needed at runtime.
@@ -593,7 +609,8 @@ RUN set -eux; \
     export MCP_PLAYWRIGHT_CORE="$mcp_core"; \
     timeout -k 60 1800 sh /opt/playwright-tools/install-verified-browsers.sh /opt/playwright-tools/browser-lock.env /tmp/playwright-archives \
       sh -c 'playwright install chromium && node "$MCP_PLAYWRIGHT_CORE/cli.js" install chromium'; \
-    rm -f /tmp/playwright-archive-server.log
+    rm -f /tmp/playwright-archive-server.log; \
+    rm -rf /tmp/node-compile-cache
 
 # retire.js 5.3.0 for bbot's retirejs module (the module's default version). The
 # module runs <deps>/tools/node/bin/node <deps>/tools/retirejs/node_modules/.bin/retire,
@@ -611,13 +628,15 @@ RUN set -eux; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/tools/node/bin /opt/bbot-deps/cache/retire_cache; \
     ln -sfn /usr/local/bin/node /opt/bbot-deps/tools/node/bin/node; \
     ln -sfn /opt/retire /opt/bbot-deps/tools/retirejs; \
-    test "$(retire --version)" = "5.3.0"
+    test "$(retire --version)" = "5.3.0"; \
+    rm -rf /tmp/node-compile-cache
 
 # Build-time assertions for the bbot-recon tool set: every tool is on PATH so the
 # bbot modules' bare-name exec resolves it, the downloaded binaries carry the target
 # architecture, and the pinned versions plus medusa's SNMP module are live. masscan
 # and medusa come from the pinned apt list; nuclei is the tools-stage binary (the
-# same 3.11.1 the module pins), not a second install.
+# same 3.11.1 the module pins), not a second install. This RUN also runs nuclei and
+# retire, so it ends by deleting the per-run state they write, as the tools stage does.
 RUN set -eux; \
     for tool in gowitness fingerprintx legba medusa masscan nuclei retire; do command -v "$tool" >/dev/null; done; \
     arch="$(dpkg --print-architecture)"; \
@@ -638,14 +657,18 @@ RUN set -eux; \
     test -x /opt/bbot-deps/tools/node/bin/node; \
     test -x /opt/bbot-deps/tools/retirejs/node_modules/.bin/retire; \
     test -d /opt/bbot-deps/tools/nuclei-state/templates/http; \
-    grep -q 'BBOT_SHARED_DEPS_DIR' /usr/local/bin/bbot
+    grep -q 'BBOT_SHARED_DEPS_DIR' /usr/local/bin/bbot; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx
 
 # Bake bbot's module data and config. Sources are commit-pinned raw URLs, checked
 # by byte size and SHA-256 (deploy/bbot/data-lock.env); the config points the
 # medusa/legba modules at the installed paths, and the patched retirejs module
 # reads the installed jsrepository. The wrapper merges this config into the scan
 # HOME on every invocation, so executor-run scans and upgraded deployments use the
-# local data instead of the upstream URLs.
+# local data instead of the upstream URLs. The wrapper runs above are bbot
+# invocations too, so the RUN ends by deleting bbot's module preload cache (a file
+# directly in cache/, rebuilt on demand) and any node/nuclei/ffuf/httpx state they
+# could have written.
 COPY deploy/bbot/data-lock.env deploy/bbot/fetch-data.sh deploy/bbot/dry-run-overrides.yml /tmp/
 COPY deploy/bbot/bbot.yml /tmp/bbot-modules.yml
 RUN set -eux; \
@@ -689,7 +712,9 @@ RUN set -eux; \
     HOME="$config_home" bbot --version >/dev/null; \
     md5sum -c /tmp/bbot-config-sum; \
     rm -f /tmp/bbot-config-sum; \
-    rm -rf "$config_home" /root/.bbot /root/.config/bbot /root/.cache/bbot
+    rm -rf "$config_home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
+    rm -rf /opt/bbot-deps/cache/module_preload_cache; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx
 
 # Strict dry-run of the bbot-recon modules. bbot can log an [ERRR] record and still
 # exit 0, so a zero exit code is not the gate: check-bbot-dry-run.py fails on Setup
@@ -720,7 +745,9 @@ RUN set -eux; \
 # (the core-deps hash file and depsinstaller/setup_status.json): they are what makes
 # the next scan skip install_core_deps() (apt/ansible), which the --network=none
 # dry-run below cannot do. scripts/release/bbot-cache-preserve.sh asserts that both
-# survive and documents how bbot names them.
+# survive and documents how bbot names them. Each dry-run also clears the state a
+# module setup can write outside $HOME (node's compile cache, nuclei's temp dirs
+# and index cache, ffuf/httpx config).
 RUN set -eux; \
     modules="$BBOT_DRY_RUN_MODULES"; \
     home=/tmp/bbot-dryrun-home; \
@@ -737,6 +764,7 @@ RUN set -eux; \
            /opt/bbot-deps/tools/nuclei-templates.lock \
            /opt/bbot-deps/tools/sudo_askpass.py \
            /opt/bbot-deps/tools/nuclei-state/config /opt/bbot-deps/tools/nuclei-state/cache; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx; \
     install -d -o 0 -g 10001 -m 0775 /opt/bbot-deps/cache/retire_cache
 
 # Same dry-run with no network at all. This is the proof that the medusa and
@@ -790,8 +818,14 @@ RUN chmod 0711 /app \
     && chmod 0711 /root
 # No setuid or setgid programs (su, passwd, mount, bbot's chrome_sandbox, ...): an
 # agent process runs as the executor and must not regain root through one, even
-# when the container runs without docker-compose.yml's no-new-privileges.
-RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+# when the container runs without docker-compose.yml's no-new-privileges. This is
+# also the last RUN, so it repeats the removals for the build-host state whose
+# creators sit in earlier layers (machine id, node compile cache, nuclei/ffuf/httpx
+# state): the shipped filesystem must not contain any of it.
+RUN set -eux; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
+    rm -f /etc/machine-id /var/lib/dbus/machine-id; \
+    rm -rf /tmp/node-compile-cache /tmp/nuclei* /root/.cache/nuclei /root/.config/ffuf /root/.config/httpx
 COPY skills/ /app/skills/
 # Third-party components shipped in this image (gowitness, legba, medusa, masscan,
 # sqlmap, bbot, nuclei, Playwright/Chromium, ...) with their versions, licences and
