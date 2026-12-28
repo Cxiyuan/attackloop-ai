@@ -17,7 +17,9 @@
 # markers gone, bbot would log "Installing ..." and the strict dry-run log checker
 # would fail the build. Everything else in the cache is per-run state that the image
 # must not ship (retire_cache, tldextract, depsinstaller/command_status,
-# depsinstaller/minimal_git.config); the Dockerfile re-creates retire_cache.
+# depsinstaller/minimal_git.config, and module_preload_cache, which bbot keeps as a
+# file directly in cache/ and which embeds the module sources' state); the Dockerfile
+# re-creates retire_cache.
 #
 # The marker is identified by name shape on purpose. bbot computes the name, and the
 # hash function can change between bbot versions, but the name stays an integer
@@ -69,7 +71,8 @@ if [ ! -f "$setup_status" ]; then
   exit 1
 fi
 
-# Everything else in cache/ is per-run state. Removing it cannot touch the dependency
+# Everything else in cache/ is per-run state, including module_preload_cache (a file)
+# and retire_cache/tldextract (directories). Removing it cannot touch the dependency
 # installer's markers, which are the two entries kept here.
 find "$cache" -mindepth 1 -maxdepth 1 ! -name "$marker" ! -name depsinstaller -exec rm -rf {} +
 find "$cache/depsinstaller" -mindepth 1 -maxdepth 1 ! -name setup_status.json -exec rm -rf {} +

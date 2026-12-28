@@ -25,7 +25,8 @@ FROM node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31b
 # npm notifier/fund/audit output; the rea stage inherits all of it.
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1 \
-    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+    npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false \
+    NODE_DISABLE_COMPILE_CACHE=1
 ARG TARGETARCH
 # Keep these version/checksum values in sync with Dockerfile.worker; the
 # Dockerfile pin test checks both images carry the same platform-tools release.
@@ -89,7 +90,9 @@ COPY sandbox/rea/package.json sandbox/rea/package-lock.json ./
 # npm ci verifies the entire locked dependency graph; no lifecycle scripts run.
 # Because --ignore-scripts skips frida's prebuild-install hook, fetch and verify
 # frida's pinned N-API prebuilt native binding explicitly by SHA-256 instead of
-# running arbitrary npm lifecycle scripts.
+# running arbitrary npm lifecycle scripts. NODE_DISABLE_COMPILE_CACHE above keeps
+# node from writing /tmp/node-compile-cache (keyed by build-host paths); the RUN
+# also deletes any residue.
 RUN set -eux; \
     timeout -k 30 900 npm ci --omit=dev --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-timeout=120000; \
     got_frida="$(node -p "require('/opt/rea/node_modules/frida/package.json').version")"; \
@@ -114,7 +117,8 @@ RUN set -eux; \
     curl -fL --retry 3 --connect-timeout 30 --max-time 900 https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar -o /opt/rea/jadx.jar; \
     echo '6e5eacf500b64292bfb73c49797c1958f6ee44646e43e868039ae7feb573ff75  /opt/rea/jadx.jar' | sha256sum -c -; \
     npm cache clean --force; \
-    rm -rf /root/.npm/_logs /root/.npm/_cacache
+    rm -rf /root/.npm/_logs /root/.npm/_cacache; \
+    rm -rf /tmp/node-compile-cache
 RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'mkdir -p /workspace/.rea-cache /workspace/.rea-tmp' 'exec /opt/rea/node_modules/.bin/rea "$@"' > /usr/local/bin/rea-task \
     && chmod 755 /usr/local/bin/rea-task \
     && timeout -k 30 600 apt-get update && timeout -k 30 1800 apt-get install -y --no-install-recommends procps=2:4.0.2-3 \
