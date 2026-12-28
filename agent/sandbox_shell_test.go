@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -530,108 +531,120 @@ func TestInteractiveShellSurfacesPolicyRefusal(t *testing.T) {
 	}
 }
 
-// tmux sets pane_dead before it fills pane_dead_status, so a pane that just
-// exited can be reported dead with an empty status and no signal. The probe is a
-// variable, so these cases drive that window deterministically instead of racing a
-// real tmux server: the contract is that a dead pane is reported with its exit
-// code once tmux publishes it, within the caller's wait budget.
-func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
-	restore := sandboxPaneDeadStatus
-	t.Cleanup(func() { sandboxPaneDeadStatus = restore })
+// tmux does not always publish pane_dead_status for a pane that exits immediately
+// (seen on CI: dead, empty status, no signal, for seconds). The launcher records the
+// status in a file instead, and the tool reads that file *inside the worker*, where
+// it lives; the agent process cannot see the worker's filesystem. The tmux probe and
+// the worker exec are variables, so these cases drive both deterministically.
+func TestSandboxPaneStateResolvesDeadPaneExitCode(t *testing.T) {
+	restoreProbe := sandboxPaneDeadStatus
+	restoreExec := sandboxShellExitFileExec
+	t.Cleanup(func() {
+		sandboxPaneDeadStatus = restoreProbe
+		sandboxShellExitFileExec = restoreExec
+	})
 
-	scripted := func(responses ...string) func() int {
+	scriptProbe := func(answer string) func() int {
 		calls := 0
 		sandboxPaneDeadStatus = func(context.Context, string, string, *actool.ToolContext) (string, error) {
 			calls++
-			if calls <= len(responses) {
-				return responses[calls-1], nil
-			}
-			return responses[len(responses)-1], nil
+			return answer, nil
 		}
 		return func() int { return calls }
 	}
+	// scriptFileAnswer answers the worker `cat` with the given stdout/exit code and
+	// records the commands it was asked to run.
+	scriptFileAnswer := func(stdout string, exitCode int) func() [][]string {
+		var seen [][]string
+		sandboxShellExitFileExec = func(_ context.Context, argv []string, _ *actool.ToolContext) (sandbox.ExecResponse, error) {
+			seen = append(seen, argv)
+			return sandbox.ExecResponse{Stdout: stdout, ExitCode: exitCode}, nil
+		}
+		return func() [][]string { return seen }
+	}
 
-	t.Run("status arrives after a few reads", func(t *testing.T) {
-		calls := scripted("1\t\t", "1\t\t", "1\t7\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
+	t.Run("worker file supplies the code tmux never published", func(t *testing.T) {
+		probeCalls := scriptProbe("1\t\t")
+		seen := scriptFileAnswer("7\n", 0)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if !dead || code == nil || *code != 7 {
-			t.Fatalf("dead=%v code=%v, want a dead pane with code 7", dead, code)
+			t.Fatalf("dead=%v code=%v, want a dead pane with code 7 from the worker file", dead, code)
 		}
-		if got := calls(); got != 3 {
-			t.Fatalf("probe ran %d times, want 3 (one per scripted answer)", got)
+		if got := probeCalls(); got != 1 {
+			t.Fatalf("probe ran %d times, want 1 (no waiting on tmux)", got)
 		}
-	})
-
-	t.Run("status never arrives stays within the budget", func(t *testing.T) {
-		calls := scripted("1\t\t")
-		start := time.Now()
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 100*time.Millisecond)
-		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		calls := seen()
+		if len(calls) != 1 {
+			t.Fatalf("worker exec ran %d times, want 1: %v", len(calls), calls)
 		}
-		if !dead || code != nil {
-			t.Fatalf("dead=%v code=%v, want a dead pane with no code", dead, code)
-		}
-		if got := calls(); got < 2 {
-			t.Fatalf("probe ran %d times, want it to re-read at least once", got)
-		}
-		if elapsed > 100*time.Millisecond+600*time.Millisecond {
-			t.Fatalf("waited %v, want at most the 100ms budget plus slack", elapsed)
+		want := []string{"cat", "--", sandboxExitFilePath("sock", "s1")}
+		if !slices.Equal(calls[0], want) {
+			t.Fatalf("read command = %v, want %v", calls[0], want)
 		}
 	})
 
-	t.Run("a killed pane does not wait for a status", func(t *testing.T) {
-		calls := scripted("1\t\t15")
+	t.Run("a killed pane has no code and does not wait", func(t *testing.T) {
+		scriptProbe("1\t\t15")
+		// The launcher never reached its printf, so the worker cat finds no file.
+		scriptFileAnswer("", 1)
 		start := time.Now()
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if !dead || code != nil {
 			t.Fatalf("dead=%v code=%v, want a dead pane killed by a signal", dead, code)
 		}
-		if got := calls(); got != 1 {
-			t.Fatalf("probe ran %d times, want 1", got)
-		}
 		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 			t.Fatalf("waited %v for a killed pane, want no wait", elapsed)
 		}
 	})
 
-	t.Run("code from the first read does not poll", func(t *testing.T) {
-		calls := scripted("1\t7\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
+	t.Run("missing file falls back to a dead pane with no code", func(t *testing.T) {
+		scriptProbe("1\t\t")
+		scriptFileAnswer("", 1)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dead || code != nil {
+			t.Fatalf("dead=%v code=%v, want a dead pane with no code", dead, code)
+		}
+	})
+
+	t.Run("a malformed file is not a code", func(t *testing.T) {
+		scriptProbe("1\t\t")
+		scriptFileAnswer("7 8\n", 0)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
+		if err != nil || !dead || code != nil {
+			t.Fatalf("dead=%v code=%v err=%v, want a dead pane with no code", dead, code, err)
+		}
+	})
+
+	t.Run("code from tmux wins and the worker is not asked", func(t *testing.T) {
+		scriptProbe("1\t7\t")
+		seen := scriptFileAnswer("9\n", 0)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
 		if err != nil || !dead || code == nil || *code != 7 {
 			t.Fatalf("dead=%v code=%v err=%v, want dead with 7", dead, code, err)
 		}
-		if got := calls(); got != 1 {
-			t.Fatalf("probe ran %d times, want 1", got)
+		if calls := seen(); len(calls) != 0 {
+			t.Fatalf("worker exec ran %d times, want 0: %v", len(calls), calls)
 		}
 	})
 
-	t.Run("live pane does not poll", func(t *testing.T) {
-		calls := scripted("0\t\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
+	t.Run("live pane asks nobody", func(t *testing.T) {
+		scriptProbe("0\t\t")
+		seen := scriptFileAnswer("7\n", 0)
+		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil)
 		if err != nil || dead || code != nil {
 			t.Fatalf("dead=%v code=%v err=%v, want a live pane", dead, code, err)
 		}
-		if got := calls(); got != 1 {
-			t.Fatalf("probe ran %d times, want 1", got)
-		}
-	})
-
-	t.Run("pane respawns while polling", func(t *testing.T) {
-		calls := scripted("1\t\t", "0\t\t")
-		dead, code, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second)
-		if err != nil || dead || code != nil {
-			t.Fatalf("dead=%v code=%v err=%v, want a live pane after respawn", dead, code, err)
-		}
-		if got := calls(); got != 2 {
-			t.Fatalf("probe ran %d times, want 2", got)
+		if calls := seen(); len(calls) != 0 {
+			t.Fatalf("worker exec ran %d times, want 0: %v", len(calls), calls)
 		}
 	})
 
@@ -639,10 +652,91 @@ func TestSandboxPaneStateWaitsForDelayedExitStatus(t *testing.T) {
 		sandboxPaneDeadStatus = func(context.Context, string, string, *actool.ToolContext) (string, error) {
 			return "", fmt.Errorf("session not found: s1")
 		}
-		if _, _, err := sandboxPaneState(t.Context(), "sock", "s1", nil, 2*time.Second); err == nil {
+		if _, _, err := sandboxPaneState(t.Context(), "sock", "s1", nil); err == nil {
 			t.Fatal("want the probe error, got nil")
 		}
 	})
+}
+
+// The status file is read and removed in the worker, and its path comes only from
+// the socket and the session id: a host-side read would silently see another /tmp.
+func TestSandboxExitFileUsesTheWorker(t *testing.T) {
+	restoreExec := sandboxShellExitFileExec
+	t.Cleanup(func() { sandboxShellExitFileExec = restoreExec })
+
+	var seen [][]string
+	sandboxShellExitFileExec = func(_ context.Context, argv []string, _ *actool.ToolContext) (sandbox.ExecResponse, error) {
+		seen = append(seen, argv)
+		switch argv[0] {
+		case "cat":
+			return sandbox.ExecResponse{Stdout: "7\n", ExitCode: 0}, nil
+		default:
+			return sandbox.ExecResponse{ExitCode: 0}, nil
+		}
+	}
+	sock := filepath.Join(t.TempDir(), "artex-runtime", "tmux.sock")
+	path := sandboxExitFilePath(sock, "s9")
+	if want := filepath.Join(filepath.Dir(sock), "artex-shell-s9.exit"); path != want {
+		t.Fatalf("exit file path = %q, want %q", path, want)
+	}
+	if code, ok := sandboxShellExitCode(t.Context(), sock, "s9", nil); !ok || code != 7 {
+		t.Fatalf("read = (%d, %v), want (7, true)", code, ok)
+	}
+	removeSandboxExitFile(t.Context(), sock, "s9", nil)
+	if len(seen) != 2 {
+		t.Fatalf("worker exec ran %d times, want 2: %v", len(seen), seen)
+	}
+	if want := []string{"cat", "--", path}; !slices.Equal(seen[0], want) {
+		t.Fatalf("read command = %v, want %v", seen[0], want)
+	}
+	if want := []string{"rm", "-f", "--", path, path + ".tmp"}; !slices.Equal(seen[1], want) {
+		t.Fatalf("remove command = %v, want %v", seen[1], want)
+	}
+}
+
+// A file that is missing (signal death) or malformed is not a code.
+func TestSandboxShellExitCodeRejectsBadFiles(t *testing.T) {
+	restoreExec := sandboxShellExitFileExec
+	t.Cleanup(func() { sandboxShellExitFileExec = restoreExec })
+
+	cases := []struct {
+		name     string
+		resp     sandbox.ExecResponse
+		wantCode int
+		wantOK   bool
+	}{
+		{"exit 7", sandbox.ExecResponse{Stdout: "7\n", ExitCode: 0}, 7, true},
+		{"no trailing newline", sandbox.ExecResponse{Stdout: "0", ExitCode: 0}, 0, true},
+		{"missing file", sandbox.ExecResponse{ExitCode: 1}, 0, false},
+		{"empty file", sandbox.ExecResponse{Stdout: "\n", ExitCode: 0}, 0, false},
+		{"two lines", sandbox.ExecResponse{Stdout: "7\n8\n", ExitCode: 0}, 0, false},
+		{"not a number", sandbox.ExecResponse{Stdout: "seven\n", ExitCode: 0}, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sandboxShellExitFileExec = func(context.Context, []string, *actool.ToolContext) (sandbox.ExecResponse, error) {
+				return tc.resp, nil
+			}
+			code, ok := sandboxShellExitCode(t.Context(), "sock", "s1", nil)
+			if ok != tc.wantOK || code != tc.wantCode {
+				t.Fatalf("read = (%d, %v), want (%d, %v)", code, ok, tc.wantCode, tc.wantOK)
+			}
+		})
+	}
+}
+
+// buildEncodedBashLaunch must keep the status write after the command and hand
+// back the command's own code, so the pane's exit and the file agree.
+func TestBuildEncodedBashLaunchRecordsExitCode(t *testing.T) {
+	launch := buildEncodedBashLaunch("printf 'esc=%s\\n' 'ok\\;'; exit 7", "/tmp/x.exit")
+	if strings.Contains(launch, "exec bash") {
+		t.Fatalf("launcher still execs, so the status write would never run: %q", launch)
+	}
+	for _, want := range []string{"; __code=$?", "umask 077", "> '/tmp/x.exit'.tmp", "mv '/tmp/x.exit'.tmp '/tmp/x.exit'", `exit "$__code"`} {
+		if !strings.Contains(launch, want) {
+			t.Errorf("launcher is missing %q: %q", want, launch)
+		}
+	}
 }
 
 // parsePaneDeadStatus is what turns one tmux answer into a state; the cases above

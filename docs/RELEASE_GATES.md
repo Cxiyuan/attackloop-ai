@@ -49,6 +49,10 @@
       `deploy/playwright/package.json` + `package-lock.json` 走 `npm ci --ignore-scripts`，
       由 lock 的 integrity 与构建期版本断言（`node -p require(...).version` 逐个比对 Dockerfile ARG）
       验证，归入 release `images` job。
+      `@playwright/mcp` 还带一层嵌套的预发布 pin：`playwright` 与 `playwright-core` 解析到
+      `1.66.0-alpha-2026-11-18`（见 `deploy/playwright/package-lock.json` 的
+      `node_modules/@playwright/mcp/node_modules/...` 条目），同样由 lock 的 integrity 固定，
+      构建期不会另行解析。
       浏览器归档同样已锁定：`deploy/playwright/browser-lock.env` 固定 6 个归档的 URL、字节数与
       SHA-256（Chromium 159.0.8154.6 / revision 1255 与 FFmpeg，amd64 + arm64），
       `deploy/playwright/install-verified-browsers.sh` 先按锁下载并校验，再用 loopback
@@ -327,11 +331,12 @@ bash scripts/release/scan-secrets.sh
    `/opt/bbot-config`（目录 root:root 0755，`merge-bbot-config.py` 与 wrapper 0755，
    生成的 `bbot-cli-options.txt` 0644——executor 只能读，不能替换）；checker 按 bbot loader
    语义只认 internal 顶层文件。
-   **仍未由该 HEAD 的双 CI 与 main dry-run 证明**，要确认三件事：生成的选项表含 bbot 3.1.0 的
-   `--no-color`、普通位置参数（trailing args）不被吞掉、dnsresolve 的 soft-fail 不再出现。
-   另外 dry-run 52166926026 的 `image main build 2` 卡在 web stage 的 `npm ci` 约 75 分钟后被
-   手动取消（同一次 run 里 main build 1 与其余 11 个镜像、binaries、compare-binaries 均
-   success），B 正在为 `npm ci` 加 fetch 超时/重试。
+   上面三件事（选项表含 bbot 3.1.0 的 `--no-color`、trailing args 不被吞、dnsresolve 的
+   soft-fail 不再出现）已由 release dry-run 52204856803 与 52213371755 的 main build 1/2
+   success 证明：两次构建都跑完两条 strict dry-run，`check-bbot-dry-run.py` 与
+   `check-bbot-dns-disabled-modules.py` 都没有报错，其中一条 RUN 就是 `--network=none`。
+   更早的 52166926026 曾卡在 web stage 的 `npm ci` 约 75 分钟（被手动取消），9df2b40 的
+   fetch 超时/重试已解决该问题。
 10. **M2 已合并但有重大问题**：`release-scripts` job 已绿（run 52154369802/52154373860），
    但 QA 指出 M2-1（image-owned 模块的**子键**语义：当前只按整块 `modules.<name>` 比较，
    子键级语义不清）、M2-2（merge 失败仅 warning，可能静默回退到运行时联网取数据）、M2-3
