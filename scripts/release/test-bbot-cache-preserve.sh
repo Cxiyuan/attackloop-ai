@@ -35,8 +35,11 @@ fail() {
 
 layout() {
   # layout <name> <marker or ""> : a cache dir with markers and per-run state.
-  dir="$tmp/$1/cache"
-  rm -rf "$tmp/$1"
+  # ${1:?} and ${tmp:?} keep an unset variable from turning the rm into `rm -rf /`.
+  name=${1:?layout needs a case name}
+  root=${tmp:?layout needs the test temp dir}
+  dir="$root/$name/cache"
+  rm -rf "${root:?}/${name:?}"
   mkdir -p "$dir/depsinstaller/command_status" "$dir/retire_cache" "$dir/tldextract" "$dir/otherdir"
   touch "$dir/depsinstaller/setup_status.json" \
         "$dir/depsinstaller/command_status/job" \

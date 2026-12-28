@@ -93,7 +93,14 @@ def extract_run_bodies(text: str) -> dict:
 
 
 def all_run_bodies(text: str):
-    """Yield the shell body of every RUN instruction in a Dockerfile."""
+    """Yield the shell body of every RUN instruction in a Dockerfile.
+
+    A comment line inside a continuation is removed by the Dockerfile parser and the
+    instruction continues after it, even though the comment has no trailing
+    backslash. Ending the instruction there instead would hide the tail of a RUN from
+    the checks below, so comment lines are skipped here and stripped from the body the
+    same way the builder does before handing it to the shell.
+    """
     lines = text.splitlines()
     instructions, current = [], None
     for line in lines:
@@ -104,6 +111,8 @@ def all_run_bodies(text: str):
                 continue
         else:
             current.append(line)
+        if current[-1].strip().startswith("#"):
+            continue
         if not current[-1].rstrip().endswith("\\"):
             instructions.append("\n".join(current))
             current = None
@@ -118,7 +127,8 @@ def all_run_bodies(text: str):
                 body = ""
                 break
             body = body.split(" ", 1)[1]
-        yield body.replace("\\\n", "")
+        kept = [line for line in body.splitlines() if not line.strip().startswith("#")]
+        yield "\n".join(kept).replace("\\\n", "")
 
 
 def run_body(name: str, body: str, tmpdir: pathlib.Path, fail_times: int):

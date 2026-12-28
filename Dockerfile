@@ -759,11 +759,6 @@ RUN set -eux; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
-    # Drop this run's cache but keep the dependency installer's markers (the
-    # core-deps hash file and depsinstaller/setup_status.json): they are what makes
-    # the next scan skip install_core_deps() (apt/ansible), which the --network=none
-    # dry-run below cannot do. The helper asserts that both survive; see
-    # scripts/release/bbot-cache-preserve.sh for how bbot names them.
     sh /tmp/bbot-cache-preserve.sh /opt/bbot-deps/cache; \
     rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
