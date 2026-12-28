@@ -390,6 +390,12 @@ jobs:
         # failing step.
         run: python scripts/release/test-dockerfile-retries.py
 
+      - name: Regression test the bbot cache preserve helper
+        # The image keeps exactly the two installer markers bbot needs to skip
+        # install_core_deps() in the --network=none dry run and in later scans.
+        # POSIX sh; builds throwaway cache layouts and asserts what survives.
+        run: sh scripts/release/test-bbot-cache-preserve.sh
+
       - name: Regression test the bbot wrapper
         # The wrapper is /usr/local/bin/bbot in the image: --no-deps always passed
         # and never duplicated, dependency-installing flags refused with exit 2,

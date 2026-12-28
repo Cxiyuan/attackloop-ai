@@ -52,6 +52,8 @@ jobs:
             dockerfile: Dockerfile.runner
           - image: worker
             dockerfile: Dockerfile.worker
+          - image: mcp-rea
+            dockerfile: Dockerfile.mcp-rea
           - image: main
             dockerfile: Dockerfile
     steps:
