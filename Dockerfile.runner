@@ -33,6 +33,10 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 # the tools stage of the main Dockerfile for the rationale. Direct packages are
 # pinned to that snapshot's versions; check-valid-until=no is required for the
 # archived Release files.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -44,7 +48,8 @@ RUN set -eux; \
     timeout -k 30 1800 apt-get install -y --no-install-recommends \
       ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
-           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    rm -f /var/cache/ldconfig/aux-cache
 COPY --from=build /out/artex-runner /usr/local/bin/artex-runner
 # The runtime stage is built for the target platform, so its dpkg
 # architecture is the architecture the entrypoint binary must match. Check

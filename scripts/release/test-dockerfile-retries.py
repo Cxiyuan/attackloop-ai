@@ -88,6 +88,35 @@ def extract_run_bodies(text: str) -> dict:
     return bodies
 
 
+def all_run_bodies(text: str):
+    """Yield the shell body of every RUN instruction in a Dockerfile."""
+    lines = text.splitlines()
+    instructions, current = [], None
+    for line in lines:
+        if current is None:
+            if re.match(r"^[A-Z]+ ", line):
+                current = [line]
+            else:
+                continue
+        else:
+            current.append(line)
+        if not current[-1].rstrip().endswith("\\"):
+            instructions.append("\n".join(current))
+            current = None
+    if current:
+        instructions.append("\n".join(current))
+    for instruction in instructions:
+        if not instruction.startswith("RUN "):
+            continue
+        body = instruction[4:]
+        while body.startswith("--"):
+            if " " not in body:
+                body = ""
+                break
+            body = body.split(" ", 1)[1]
+        yield body.replace("\\\n", "")
+
+
 def run_body(name: str, body: str, tmpdir: pathlib.Path, fail_times: int):
     work = tmpdir / name
     subprocess.run(["rm", "-rf", str(work)])
@@ -190,6 +219,52 @@ def main() -> int:
                 assert "timeout" in stripped, f"{name}: apt-get without timeout: {stripped}"
             if "npm ci" in stripped and not stripped.startswith("#"):
                 assert "timeout" in stripped, f"{name}: npm ci without timeout: {stripped}"
+
+    # 7. Every RUN that installs or purges packages must delete ldconfig's
+    #    readdir-ordered cache after its last apt-get call: repro-debug found
+    #    /var/cache/ldconfig/aux-cache as the only differing file between two image
+    #    builds (same entries and size, different bytes).
+    apt_files = (
+        "Dockerfile",
+        "Dockerfile.worker",
+        "Dockerfile.runner",
+        "Dockerfile.mcp-rea",
+        "Dockerfile.egress-proxy",
+    )
+    marker = "rm -f /var/cache/ldconfig/aux-cache"
+    problems = []
+    apt_runs = 0
+    for name in apt_files:
+        text = (ROOT / name).read_text()
+        for index, body in enumerate(all_run_bodies(text), 1):
+            if "apt-get install" not in body and "apt-get purge" not in body:
+                continue
+            apt_runs += 1
+            last_apt = max(body.rfind("apt-get install"), body.rfind("apt-get purge"))
+            position = body.rfind(marker)
+            if position < 0:
+                problems.append(f"{name} RUN #{index}: does not delete /var/cache/ldconfig/aux-cache")
+            elif position < last_apt:
+                problems.append(
+                    f"{name} RUN #{index}: deletes /var/cache/ldconfig/aux-cache before its apt-get call"
+                )
+    assert not problems, "readdir-ordered ldconfig cache not cleaned:\n" + "\n".join(problems)
+    assert apt_runs >= 8, f"expected at least 8 apt RUNs to check, found {apt_runs}"
+
+    # 8. The stage that installs the fonts-* packages also clears fontconfig's
+    #    mtime-embedding cache files, keeping the directory itself.
+    font_runs = 0
+    for index, body in enumerate(all_run_bodies((ROOT / "Dockerfile").read_text()), 1):
+        if "fonts-" not in body:
+            continue
+        font_runs += 1
+        assert "rm -rf /var/cache/fontconfig/*" in body, (
+            f"Dockerfile RUN #{index} installs fonts-* but does not clear /var/cache/fontconfig/*"
+        )
+        assert "rm -rf /var/cache/fontconfig\n" not in body, (
+            f"Dockerfile RUN #{index} removes the /var/cache/fontconfig directory instead of its contents"
+        )
+    assert font_runs >= 1, "no RUN installing fonts-* was found"
 
     print("dockerfile-retries tests: PASS")
     return 0

@@ -36,6 +36,10 @@ ARG ANDROID_PLATFORM_TOOLS_SHA256=214548146cadb2ca3508143d8a1d4be4c59de5bb837253
 # pinned to that snapshot's versions; check-valid-until=no is required for the
 # archived Release files. The rea stage inherits this sources.list, so its apt-get
 # update for procps reads the same archive state.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -52,7 +56,8 @@ RUN set -eux; \
     chage -d 1 exec; \
     rm -f /etc/shadow- /etc/passwd- /etc/group- /etc/gshadow-; \
     mkdir /workspace && chown 10001:10001 /workspace; \
-    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
+    rm -f /var/cache/ldconfig/aux-cache
 # Pinned platform-tools adb client, used by the REA container's adb shim. Google
 # publishes Linux platform-tools only for amd64; the shim reports it if missing.
 RUN set -eux; \
@@ -114,7 +119,8 @@ RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'mkdir -p /workspace/.rea-cache /workspa
     && chmod 755 /usr/local/bin/rea-task \
     && timeout -k 30 600 apt-get update && timeout -k 30 1800 apt-get install -y --no-install-recommends procps=2:4.0.2-3 \
     && rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
-           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states \
+    && rm -f /var/cache/ldconfig/aux-cache
 ENV JAVA_HOME=/opt/java/openjdk \
     REA_JADX_MCP_JAR=/opt/rea/jadx.jar \
     REA_JADX_HEAP_MIB=2048 \
