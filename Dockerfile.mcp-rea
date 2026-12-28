@@ -43,8 +43,8 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
       ca-certificates=20250419~deb12u2 python3=3.11.2-1+b1 curl=7.88.1-10+deb12u15; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
@@ -58,7 +58,7 @@ RUN set -eux; \
 RUN set -eux; \
     mkdir -p /usr/local/lib/artex-adb; \
     if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
         "https://dl.google.com/android/repository/platform-tools_r${ANDROID_PLATFORM_TOOLS_VERSION}-linux.zip" \
         -o /tmp/platform-tools.zip; \
       echo "${ANDROID_PLATFORM_TOOLS_SHA256}  /tmp/platform-tools.zip" | sha256sum -c -; \
@@ -86,7 +86,7 @@ COPY sandbox/rea/package.json sandbox/rea/package-lock.json ./
 # frida's pinned N-API prebuilt native binding explicitly by SHA-256 instead of
 # running arbitrary npm lifecycle scripts.
 RUN set -eux; \
-    npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
+    timeout -k 30 900 npm ci --omit=dev --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-timeout=120000; \
     got_frida="$(node -p "require('/opt/rea/node_modules/frida/package.json').version")"; \
     if [ "${got_frida}" != "${FRIDA_VERSION}" ]; then \
       echo "frida version mismatch: package-lock installed ${got_frida}, ARG FRIDA_VERSION=${FRIDA_VERSION}" >&2; \
@@ -98,7 +98,7 @@ RUN set -eux; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     asset="frida-v${FRIDA_VERSION}-napi-v8-linux-${FRIDA_ARCH}.tar.gz"; \
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
       "https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/${asset}" \
       -o "/tmp/${asset}"; \
     echo "${FRIDA_SUM}  /tmp/${asset}" | sha256sum -c -; \
@@ -106,13 +106,13 @@ RUN set -eux; \
     rm -f "/tmp/${asset}"; \
     test -f /opt/rea/node_modules/frida/build/frida_binding.node; \
     node -e "const frida = require('/opt/rea/node_modules/frida'); if (typeof frida.enumerateDevices !== 'function') process.exit(1);"; \
-    curl -fL --retry 3 https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar -o /opt/rea/jadx.jar; \
+    curl -fL --retry 3 --connect-timeout 30 --max-time 900 https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar -o /opt/rea/jadx.jar; \
     echo '6e5eacf500b64292bfb73c49797c1958f6ee44646e43e868039ae7feb573ff75  /opt/rea/jadx.jar' | sha256sum -c -; \
     npm cache clean --force; \
     rm -rf /root/.npm/_logs /root/.npm/_cacache
 RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'mkdir -p /workspace/.rea-cache /workspace/.rea-tmp' 'exec /opt/rea/node_modules/.bin/rea "$@"' > /usr/local/bin/rea-task \
     && chmod 755 /usr/local/bin/rea-task \
-    && apt-get update && apt-get install -y --no-install-recommends procps=2:4.0.2-3 \
+    && timeout -k 30 600 apt-get update && timeout -k 30 1800 apt-get install -y --no-install-recommends procps=2:4.0.2-3 \
     && rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
 ENV JAVA_HOME=/opt/java/openjdk \

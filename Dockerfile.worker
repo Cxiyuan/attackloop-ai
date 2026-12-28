@@ -18,7 +18,7 @@ RUN set -eux; \
     esac; \
     mkdir -p /out /tmp/ffuf/x; \
     asset="ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz"; \
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
       "https://github.com/ffuf/ffuf/releases/download/${FFUF_VERSION}/${asset}" \
       -o "/tmp/ffuf/${asset}"; \
     got="$(sha256sum "/tmp/ffuf/${asset}" | cut -d' ' -f1)"; \
@@ -89,8 +89,8 @@ RUN set -eux; \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261227T000000Z bookworm-updates main' \
       'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261227T000000Z bookworm-security main' \
       > /etc/apt/sources.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
       bash=5.2.15-2+b13 ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
       dnsutils=1:9.18.49-1~deb12u3 git=1:2.39.5-0+deb12u3 \
       iputils-ping=3:20221126-1+deb12u1 jq=1.6-2.1+deb12u3 netcat-openbsd=1.219-1 \
@@ -112,8 +112,8 @@ RUN set -eux; \
 # unverified package or build dependency is fetched; build-only pip/setuptools
 # packages are removed afterwards.
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
+    timeout -k 30 600 apt-get update; \
+    timeout -k 30 1800 apt-get install -y --no-install-recommends \
       python3-pip=23.0.1+dfsg-1 python3-setuptools=66.1.1-1+deb12u2 \
       python3-wheel=0.38.4-2; \
     printf '%s\n' \
@@ -125,7 +125,7 @@ RUN set -eux; \
       "pygments==2.19.1 --hash=sha256:9ea1544ad55cecf4b8242fab6dd35a93bbce657034b0611ee383099054ab6d8c" \
       "websockets==13.1 --hash=sha256:87c6e35319b46b99e168eb98472d6c7d8634ee37750d7693656dc766395df096 --hash=sha256:308e20f22c2c77f3f39caca508e765f8725020b84aa963474e18c59accbf4c02 --hash=sha256:a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f" \
       > /tmp/requirements-frida.txt; \
-    pip3 install --no-cache-dir --no-compile --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
+    timeout -k 30 1800 pip3 install --no-cache-dir --no-compile --break-system-packages --no-build-isolation --require-hashes -r /tmp/requirements-frida.txt; \
     rm -f /tmp/requirements-frida.txt; \
     apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
@@ -148,7 +148,7 @@ RUN python3 -X pycache_prefix=/usr/local/lib/artex-pycache -m compileall -q -j0 
 RUN set -eux; \
     mkdir -p /usr/local/lib/artex-adb; \
     if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 30 --max-time 900 \
         "https://dl.google.com/android/repository/platform-tools_r${ANDROID_PLATFORM_TOOLS_VERSION}-linux.zip" \
         -o /tmp/platform-tools.zip; \
       echo "${ANDROID_PLATFORM_TOOLS_SHA256}  /tmp/platform-tools.zip" | sha256sum -c -; \

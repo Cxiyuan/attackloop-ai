@@ -23,7 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 COPY jepa_service/requirements.lock /tmp/requirements.lock
-RUN pip install --no-cache-dir --no-compile --require-hashes --only-binary :all: \
+RUN timeout -k 30 3600 pip install --no-cache-dir --no-compile --require-hashes --only-binary :all: \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         -r /tmp/requirements.lock \
     && rm -f /tmp/requirements.lock \
