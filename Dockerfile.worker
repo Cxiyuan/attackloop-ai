@@ -82,6 +82,10 @@ ARG FRIDA_TOOLS_VERSION=14.11.0
 # Packages indexes; check-valid-until=no is required for archived Release files.
 # The sources.list written here stays in place for the later python3-pip and purge
 # steps.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -105,7 +109,8 @@ RUN set -eux; \
     mkdir -p /workspace /home/exec /mnt/extra; \
     chown -R 10001:10001 /workspace /home/exec; \
     chown 0:0 /mnt/extra; \
-    chmod 0755 /mnt/extra
+    chmod 0755 /mnt/extra; \
+    rm -f /var/cache/ldconfig/aux-cache
 
 # Pinned Python frida + frida-tools client for Android dynamic instrumentation.
 # Installed from a fully hash-pinned closure with --no-build-isolation so no
@@ -135,7 +140,8 @@ RUN set -eux; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
     python3 -c 'import frida, frida_tools, sys; assert frida.__version__ == sys.argv[1], frida.__version__' "${FRIDA_VERSION}"; \
     frida --version; \
-    frida-ps --version
+    frida-ps --version; \
+    rm -f /var/cache/ldconfig/aux-cache
 
 # artex-runner sets PYTHONPYCACHEPREFIX to this directory so Python never reads
 # a __pycache__ shipped inside /workspace. Prebuilding the system modules here

@@ -163,6 +163,10 @@ ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
 # even after a mirror push. check-valid-until=no is required for archived Release
 # files; their signatures are still verified against the archive keyring. Bump the
 # timestamp deliberately, after checking the Release files at the new timestamp.
+# Each apt RUN below ends by deleting /var/cache/ldconfig/aux-cache. ldconfig
+# builds that cache by walking the library directories in readdir order, so two
+# builds of the same package set write different bytes; it is a pure cache, and
+# the loader falls back to its default search paths when it is gone.
 RUN set -eux; \
     rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
     printf '%s\n' \
@@ -175,7 +179,8 @@ RUN set -eux; \
       ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 \
       git=1:2.39.5-0+deb12u3 unzip=6.0-28+deb12u1; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
-           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states
+           /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
+    rm -f /var/cache/ldconfig/aux-cache
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) PD_ARCH=amd64; FFUF_ARCH=amd64; DALFOX_ARCH=x86_64; LEGBA_ARCH=x86_64; \
@@ -288,11 +293,13 @@ ARG TARGETARCH
 # and openssl satisfy bbot's own core-dependency check, so even a --no-deps dry-run
 # finds nothing to install; the rest of the additions are Playwright 1.65.1's
 # Debian 12 install-deps set, so `playwright install chromium` runs without
-# --with-deps and resolves nothing at build time. Build-host-specific apt trigger
-# caches are removed: /var/cache/fontconfig/* (fc-cache embeds directory mtimes).
-# /etc/ld.so.cache is kept on purpose: it is a library-name/path index with no
-# timestamps, regenerated deterministically by ldconfig from this fixed package
-# set, and removing it would only risk runtime library resolution.
+# --with-deps and resolves nothing at build time. Build-host-specific caches are
+# removed at the end of the RUN: /var/cache/fontconfig/* (fc-cache embeds the
+# mtimes of the fonts-* directories above; the directory itself stays) and
+# /var/cache/ldconfig/aux-cache (readdir-ordered, see above). /etc/ld.so.cache is
+# kept on purpose: it is a library-name/path index with no timestamps, regenerated
+# deterministically by ldconfig from this fixed package set, and removing it would
+# only risk runtime library resolution.
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
       amd64) SSHPASS="sshpass=1.09-1+b1" ;; \
@@ -337,7 +344,8 @@ RUN set -eux; \
       "$SSHPASS"; \
     rm -rf /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log \
            /var/lib/apt/lists/* /var/cache/apt/archives/* /var/lib/apt/extended_states; \
-    rm -rf /var/cache/fontconfig/*
+    rm -rf /var/cache/fontconfig/*; \
+    rm -f /var/cache/ldconfig/aux-cache
 # Python packages needed by agent-generated scripts. Installed from a fully hashed
 # lock: every direct and transitive package is pinned with == and a SHA-256 in
 # requirements-runtime.lock, and --require-hashes makes pip refuse anything that is
@@ -707,6 +715,12 @@ RUN set -eux; \
 # DNS_NAME. check-bbot-dns-disabled-modules.py re-derives both populations and the
 # resolver switch from the installed bbot sources and the throwaway config, and
 # fails before bbot runs if the config is not self-consistent.
+#
+# Each dry-run then drops its own cache but keeps the dependency installer's markers
+# (the core-deps hash file and depsinstaller/setup_status.json): they are what makes
+# the next scan skip install_core_deps() (apt/ansible), which the --network=none
+# dry-run below cannot do. scripts/release/bbot-cache-preserve.sh asserts that both
+# survive and documents how bbot names them.
 RUN set -eux; \
     modules="$BBOT_DRY_RUN_MODULES"; \
     home=/tmp/bbot-dryrun-home; \
@@ -718,11 +732,6 @@ RUN set -eux; \
     /opt/bbot/bin/python /tmp/check-bbot-dry-run.py /tmp/bbot-dryrun.log "$modules" || { cat /tmp/bbot-dryrun.log; exit 1; }; \
     rm -f /tmp/bbot-dryrun.log; \
     rm -rf "$home" /root/.bbot /root/.config/bbot /root/.cache/bbot; \
-    # Drop this run's cache but keep the dependency installer's markers (the
-    # core-deps hash file and depsinstaller/setup_status.json): they are what makes
-    # the next scan skip install_core_deps() (apt/ansible), which the --network=none
-    # dry-run below cannot do. The helper asserts that both survive; see
-    # scripts/release/bbot-cache-preserve.sh for how bbot names them.
     sh /tmp/bbot-cache-preserve.sh /opt/bbot-deps/cache; \
     rm -rf /opt/bbot-deps/temp/* \
            /opt/bbot-deps/tools/nuclei-templates.lock \
